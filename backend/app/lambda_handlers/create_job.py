@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import random
 import time
 import uuid
 from datetime import datetime, timezone
@@ -42,6 +43,10 @@ DAILY_JOB_LIMIT = int(os.environ.get("DAILY_JOB_LIMIT", "50"))  # global ceiling
 PER_CLIENT_DAILY_LIMIT = int(os.environ.get("PER_CLIENT_DAILY_LIMIT", "10"))
 # Same ceiling as process_job.MAX_IMAGE_BYTES; S3 enforces it at upload time
 MAX_UPLOAD_BYTES = 3_670_016
+# Parallel POST /jobs all bump the same counter rows, and DynamoDB cancels
+# overlapping transactions with TransactionConflict. Retry those a few times.
+TXN_CONFLICT_RETRIES = 3
+TXN_CONFLICT_BASE_DELAY = 0.05  # seconds; doubles each retry, with random jitter
 
 
 def handler(event, context):
@@ -155,21 +160,28 @@ def _check_and_increment_daily_limit(client_id: str):
             "ExpressionAttributeValues": {":one": Decimal("1"), ":limit": Decimal(str(limit)), ":ttl": expires},
         }}
 
-    try:
-        dynamodb.meta.client.transact_write_items(TransactItems=[
-            bump(f"JOBS#{today}", DAILY_JOB_LIMIT),
-            bump(f"JOBS#{today}#{client_id}", PER_CLIENT_DAILY_LIMIT),
-        ])
-        return None
-    except ClientError as e:
-        if e.response["Error"]["Code"] != "TransactionCanceledException":
+    items = [
+        bump(f"JOBS#{today}", DAILY_JOB_LIMIT),
+        bump(f"JOBS#{today}#{client_id}", PER_CLIENT_DAILY_LIMIT),
+    ]
+    for attempt in range(TXN_CONFLICT_RETRIES + 1):
+        try:
+            dynamodb.meta.client.transact_write_items(TransactItems=items)
+            return None
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "TransactionCanceledException":
+                raise
+            reasons = [r.get("Code") for r in e.response.get("CancellationReasons", [])]
+            if len(reasons) == 2 and reasons[1] == "ConditionalCheckFailed":
+                return "client"  # checked first so a throttled user sees their own limit
+            if len(reasons) == 2 and reasons[0] == "ConditionalCheckFailed":
+                return "global"
+            if "TransactionConflict" in reasons and attempt < TXN_CONFLICT_RETRIES:
+                # Another request was writing the same row. Wait a random,
+                # growing moment so parallel callers stop colliding, then retry.
+                time.sleep(random.uniform(0, TXN_CONFLICT_BASE_DELAY * 2 ** attempt))
+                continue
             raise
-        reasons = [r.get("Code") for r in e.response.get("CancellationReasons", [])]
-        if len(reasons) == 2 and reasons[1] == "ConditionalCheckFailed":
-            return "client"  # checked first so a throttled user sees their own limit
-        if len(reasons) == 2 and reasons[0] == "ConditionalCheckFailed":
-            return "global"
-        raise
 
 
 def _response(status_code: int, body: dict) -> dict:

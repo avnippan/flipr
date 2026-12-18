@@ -7,7 +7,7 @@ Photo of a clothing item -> Bedrock Claude vision -> eBay active-listing comps (
 
 ## Layout
 - `template.yaml`: all AWS resources (SAM). `samconfig.dev.toml`, `samconfig.prod.toml`.
-- `backend/app/lambda_handlers/`: create_job, process_job, get_job, post_to_ebay, refresh_ebay_token (analyze_item is deprecated).
+- `backend/app/lambda_handlers/`: create_job, process_job, get_job, post_to_ebay, refresh_ebay_token, create_session, rotate_invite_code.
 - `backend/app/services/`: bedrock_vision, bedrock_listing, listing (prompts + validation), pricing, ebay_poster, ebay_token.
 - `backend/app/services/scrapers/`: archived research code. Not used. Don't wire it in.
 - `index.html`: the whole frontend.

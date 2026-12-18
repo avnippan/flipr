@@ -146,3 +146,47 @@ def test_other_dynamodb_errors_are_not_reported_as_429(aws):
     )
     resp = create_job.handler(_event(), None)
     assert resp["statusCode"] == 500
+
+
+# --- TransactionConflict retries (parallel POST /jobs on the same counter rows) ---
+
+def _conflict():
+    """DynamoDB cancels overlapping transactions on the same item like this."""
+    return ClientError(
+        {"Error": {"Code": "TransactionCanceledException"},
+         "CancellationReasons": [{"Code": "TransactionConflict"}, {"Code": "TransactionConflict"}]},
+        "TransactWriteItems",
+    )
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    """Skip the real backoff wait so tests stay fast; record the waits."""
+    waits = []
+    monkeypatch.setattr(create_job.time, "sleep", waits.append)
+    return waits
+
+
+def test_conflict_then_success_returns_202(aws, no_sleep):
+    aws.txn.side_effect = [_conflict(), None]
+    resp = create_job.handler(_event(), None)
+    assert resp["statusCode"] == 202
+    assert aws.txn.call_count == 2
+    assert len(no_sleep) == 1
+    aws.sqs.send_message.assert_called_once()
+
+
+def test_conflict_every_time_gives_up_after_three_retries_with_500(aws, no_sleep):
+    aws.txn.side_effect = _conflict()
+    resp = create_job.handler(_event(), None)
+    assert resp["statusCode"] == 500
+    assert aws.txn.call_count == 4  # first try + 3 retries
+    aws.sqs.send_message.assert_not_called()
+
+
+def test_client_limit_is_not_retried(aws, no_sleep):
+    aws.txn.side_effect = _cancelled(client_failed=True)
+    resp = create_job.handler(_event(), None)
+    assert resp["statusCode"] == 429
+    assert aws.txn.call_count == 1
+    assert no_sleep == []

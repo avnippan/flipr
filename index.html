@@ -167,6 +167,7 @@ function formatRelativeTime(timestamp) {
 // whole batch's items to get a price range for the History row.
 function getPriceRange(items) {
   const prices = items
+    .filter(item => item.result) // skip photos whose job failed
     .map(item => {
       const pm = item.result.listings.find(l => l.platform === 'poshmark') || {};
       const eb = item.result.listings.find(l => l.platform === 'ebay') || {};
@@ -508,23 +509,26 @@ function ProcessingScreen({ files, onDone, onRetry }) {
         if (!(await ensureSession())) throw new Error('An invite code is needed to analyze photos.');
         // Lambda's /jobs endpoint processes one image per job, so run each
         // uploaded photo as its own job, in parallel, then combine results.
-        const results = await Promise.all(files.map(runOneJob));
+        // allSettled (not all): one failed photo must not throw away the rest.
+        const settled = await Promise.allSettled(files.map(runOneJob));
         if (cancelled) return;
         setPhase('analyzing');
         if (cancelled) return;
 
-        const combined = {
-          status: 'completed',
-          items: results.filter(Boolean).map(r => ({
-            job_id: r.job_id,
-            result: {
-              metadata: r.metadata,
-              comps: r.comps,
-              listings: r.listings,
-            },
-          })),
-        };
-        onDone(results[0]?.job_id || '', combined);
+        // Keep one entry per photo, in order, so previewUrls[index] still
+        // matches. A failed photo becomes an error entry shown as its own card.
+        const items = settled.map(s => {
+          if (s.status === 'rejected') {
+            return { job_id: null, error: s.reason?.message || 'This photo failed.', result: null };
+          }
+          const r = s.value;
+          if (!r) return null; // cancelled
+          return { job_id: r.job_id, result: { metadata: r.metadata, comps: r.comps, listings: r.listings } };
+        }).filter(Boolean);
+        // If every photo failed there is nothing to show: use the retry screen.
+        if (items.length > 0 && items.every(i => i.error)) throw new Error(items[0].error);
+        const firstOk = items.find(i => !i.error);
+        onDone(firstOk?.job_id || '', { status: 'completed', items });
       } catch (err) {
         if (!cancelled) setError(err.message);
       }
@@ -580,7 +584,10 @@ function ProcessingScreen({ files, onDone, onRetry }) {
    SCREEN 3: RESULTS
 ══════════════════════════════════════════ */
 function ResultsScreen({ jobId, jobData, previewUrls, onNewBatch, onBackHome }) {
-  const listings = jobData.items.map((item, index) => ({
+  const failed = jobData.items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.error);
+  const listings = jobData.items.map((item, index) => ({ item, index })).filter(({ item }) => !item.error).map(({ item, index }) => ({
     itemIndex: index,
     jobId: item.job_id,
     imageUrl: previewUrls[index],
@@ -596,6 +603,9 @@ function ResultsScreen({ jobId, jobData, previewUrls, onNewBatch, onBackHome }) 
 
       <div style={{ padding: '12px 20px 20px' }}>
         <div style={{ fontFamily: "'Archivo Condensed', sans-serif", fontWeight: 700, fontSize: 30, letterSpacing: '0.2px', color: COLORS.ink }}>{listings.length} listings ready</div>
+        {failed.length > 0 && (
+          <div style={{ fontSize: 14, color: COLORS.tagRed, marginTop: 6 }}>{failed.length} {failed.length === 1 ? 'photo' : 'photos'} failed</div>
+        )}
         <div style={{ fontSize: 14, color: COLORS.graphite, marginTop: 6 }}>Tap copy to use a listing</div>
       </div>
 
@@ -603,6 +613,17 @@ function ResultsScreen({ jobId, jobData, previewUrls, onNewBatch, onBackHome }) 
       <div style={{ flex: 1, overflowY: 'auto', padding: '0 20px 20px', display: 'flex', flexDirection: 'column', gap: 12 }}>
         {listings.map((listing) => (
           <ListingCard key={listing.itemIndex} listing={listing} jobId={listing.jobId} itemIndex={listing.itemIndex} />
+        ))}
+        {failed.map(({ item, index }) => (
+          <div key={`failed-${index}`} style={{ display: 'flex', gap: 12, alignItems: 'center', background: '#ffffff', borderRadius: 12, border: `1px solid ${COLORS.tagRed}`, padding: 12 }}>
+            {previewUrls[index] && (
+              <img src={previewUrls[index]} alt="" style={{ width: 48, height: 48, borderRadius: 8, objectFit: 'cover', flexShrink: 0 }} />
+            )}
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 14, fontWeight: 600, color: COLORS.ink }}>Photo {index + 1} failed</div>
+              <div style={{ fontSize: 13, color: COLORS.graphite, marginTop: 2 }}>{item.error}. Start a new batch to try it again.</div>
+            </div>
+          </div>
         ))}
       </div>
 

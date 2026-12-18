@@ -2,113 +2,151 @@
 
 [![CI](https://github.com/avnippan/flipr/actions/workflows/ci.yml/badge.svg)](https://github.com/avnippan/flipr/actions/workflows/ci.yml)
 
-An AI-powered resale automation tool. Upload a clothing photo and get back platform-specific listings for eBay and Poshmark, priced from comparable active eBay listings (asking prices, not confirmed sales).
+Flipr turns a photo of a clothing item into ready-to-edit listing drafts for eBay and Poshmark, with a suggested price based on comparable eBay listings. It is a serverless AWS project I built to learn how to design, secure and operate a small cloud system end to end.
 
-**[Live demo →](https://d377x649uzc3in.cloudfront.net)**
+**[Live demo](https://d377x649uzc3in.cloudfront.net)** (the demo is invite-only and capped per day to control cost, so it may be unavailable or ask for a code)
+
+<!-- Screenshots go in docs/screenshots/. Replace these placeholders once the files exist. -->
+| Upload | Results | Edit listing |
+| :---: | :---: | :---: |
+| ![Upload screen](docs/screenshots/upload.png) | ![Results screen](docs/screenshots/results.png) | ![Edit listing screen](docs/screenshots/edit-listing.png) |
 
 ---
 
+## Who it is for
+
+Resellers who list clothing on more than one marketplace. Two chores take most of their time: working out what an item is worth, and writing a listing for each site in that site's style. Flipr drafts both from one photo. The reseller reviews and edits everything before using it.
+
 ## What it does
 
-Resellers spend most of their time on two things: figuring out what an item is worth and writing the listing. Flipr automates both.
+1. **Upload a photo.** The browser uploads straight to S3 using a presigned URL, so the image never passes through the API.
+2. **Identify the item.** AWS Bedrock (Claude Sonnet 4.5, Converse API) reads brand, type, condition, color, material and notable details.
+3. **Price it.** The eBay Browse API returns comparable *active* listings. The suggested price is 95% of their median.
+4. **Draft two listings.** Bedrock writes separate eBay and Poshmark copy, each in that platform's voice, with structured item specifics kept apart from the prose description.
+5. **Validate.** A deterministic pass strips marketing filler, enforces hashtag format and maps categories, so malformed output is caught in code and not left to the model.
+6. **Review.** Every field is editable before anything is copied.
 
-1. **Upload a photo** — goes straight to S3 via a presigned URL, never through the API server
-2. **AI identifies the item** — AWS Bedrock (Claude Sonnet 4.5, Converse API) reads brand, type, condition, color, material, and notable details
-3. **Active-listing pricing** — eBay Browse API pulls comparable *active* listings and sets a suggested price at 95% of their median, priced to move rather than sit. These are asking prices, not what items actually sold for, and the UI says so on every price. The source sits behind a swappable comps provider that labels its data as sold or active, so a sold-price source can be added without changing the pipeline
-4. **Platform-specific listings** — Bedrock generates separate copy for eBay and Poshmark, each following that platform's voice, structured item specifics, and format rules
-5. **Quality enforcement** — a deterministic post-processing pass strips marketing filler, enforces hashtag format, and maps categories — no hallucinated fields reach the user
-6. **Review and edit** — every field is user-editable before use; nothing gets copied without a chance to correct it
+Posting to eBay through the Sell API is implemented (idempotent, rate-limited) but the button is disabled in the public demo. See [Why the demo's posting button is disabled](#why-the-demos-posting-button-is-disabled).
 
-Live eBay posting is implemented (idempotent, rate-limited, three-step Sell API flow) but disabled in the public demo — it requires an authenticated admin endpoint that can't safely be exposed client-side. See [Architecture](#architecture) for why.
+## Limits you should know about
 
-### What the pricing is and isn't
-
-- **Is:** the median of comparable active eBay listings, discounted 5%, with the sample size, range and individual comps shown next to the price.
-- **Isn't:** a sold-price or market-value model. eBay's Browse API has no sold filter, and no sold-price data is used anywhere today.
-- **Poshmark:** the listed price is the eBay figure plus 10%, a disclosed heuristic and not Poshmark data.
+- **Prices are asking prices, not sold prices.** eBay's Browse API has no sold filter, and Flipr uses no sold-price data. The suggested price is 95% of the median of active listings, with the sample size, range and individual comps shown beside it. The UI says "asking price" next to every number. The comps source sits behind a small provider interface that labels data as sold or active, so a sold-price source could be added without changing the pipeline.
+- **Poshmark price is a heuristic.** It is the eBay figure plus 10%, disclosed on screen. It is not Poshmark data.
+- **The invite code is not real authentication.** It limits casual abuse of a public demo. There are no per-user accounts.
+- **Client identity for the per-client cap is the IP address.** People behind one network share a quota, and an attacker can rotate IPs.
+- **Bedrock Guardrails are optional.** The template accepts a guardrail ID, but it defaults to empty, so they are off unless you configure one.
+- **No live eBay posting in the demo.** eBay restricts the values allowed for apparel Size, and the poster currently sends free text, so posting needs more work before real use.
+- Single region, no tracing, no dashboard, and no alarm on the dead-letter queue.
 
 ---
 
 ## Architecture
 
-Production runs serverless on AWS. A local FastAPI server exists for development but is not what's deployed.
+```mermaid
+flowchart LR
+    Browser["Browser<br/>(single-file React app)"]
+    CF["CloudFront"]
+    DemoS3[("S3<br/>demo site (private)")]
+    APIGW["API Gateway"]
+    Session["create_session<br/>Lambda"]
+    Create["create_job<br/>Lambda"]
+    Get["get_job<br/>Lambda"]
+    SQS["SQS<br/>AnalysisQueue"]
+    DLQ["SQS<br/>dead-letter queue"]
+    Worker["process_job<br/>Lambda"]
+    DDB[("DynamoDB<br/>jobs, caps, tokens")]
+    Photos[("S3<br/>photos")]
+    Bedrock["AWS Bedrock<br/>Claude vision + listing"]
+    Ebay["eBay Browse API"]
+    CW["CloudWatch<br/>logs, metrics, alarm"]
 
+    Browser -->|HTTPS| CF --> DemoS3
+    Browser -->|POST /session| APIGW
+    Browser -->|POST /jobs| APIGW
+    Browser -->|GET /jobs/id, polling| APIGW
+    APIGW --> Session
+    APIGW --> Create
+    APIGW --> Get
+    Create -->|"job record + daily caps<br/>(one transaction)"| DDB
+    Create -->|presigned POST| Browser
+    Create -->|enqueue| SQS
+    Browser -->|"photo upload (presigned POST)"| Photos
+    SQS --> Worker
+    SQS -.->|after 3 failed deliveries| DLQ
+    Worker --> Photos
+    Worker --> Bedrock
+    Worker --> Ebay
+    Worker -->|results| DDB
+    Get --> DDB
+    Worker -.-> CW
 ```
-Client
-  |
-  |-- POST /jobs ------------------------> CreateJobFunction
-  |   (X-Invite-Code header; 401 if wrong,    |
-  |    429 past the daily job cap)            |
-  |                                          |-- writes job record -> DynamoDB (JobsTable)
-  |                                          |-- generates presigned S3 URL
-  |                                          `-- enqueues -> SQS (AnalysisQueue)
-  |
-  |-- PUT {presigned_url} ----------------> S3 (direct upload, bypasses API)
-  |                                          |
-  |                                          SQS triggers --> ProcessJobFunction
-  |                                                              |
-  |                                                              |-- Bedrock Claude -> vision (ItemMetadata)
-  |                                                              |-- eBay Browse API -> active-listing comps (CompResult)
-  |                                                              |-- Bedrock Claude -> listings x2, concurrent
-  |                                                              |     (eBay + Poshmark, item_specifics separated
-  |                                                              |      from prose description)
-  |                                                              `-- writes results -> DynamoDB
-  |
-  `-- GET /jobs/{id} ---------------------> GetJobFunction (poll for status/results)
 
-A job that hits an error is caught by the worker, marked `failed` with a readable message, and not retried. A queue message only moves to AnalysisDLQ after 3 delivery attempts, which happens when the worker itself crashes or times out (for example, it cannot write to DynamoDB).
+Three more Lambdas sit outside the main flow: `post_to_ebay` (admin-only eBay posting), `refresh_ebay_token` (weekly check on the eBay refresh token) and `rotate_invite_code` (scheduled replacement of the invite code).
 
-POST /admin/post-to-ebay --------------> PostToEbayFunction
-  (API-key gated, idempotent via conditional DynamoDB write, 50/day rate limit,
-   lazy OAuth token refresh with a distributed lock against concurrent refresh)
-```
+A job that hits an error is caught by the worker, marked `failed` with a readable message, and not retried. A message only reaches the dead-letter queue after 3 delivery attempts, which happens when the worker itself crashes or times out.
 
-### Abuse protection on `POST /jobs`
+## Key engineering decisions
 
-Every job costs Bedrock tokens, so the endpoint is gated three ways: an invite code (`X-Invite-Code` header, checked against SSM `/flipr/invite-code`, returns 401), an atomic daily cap on jobs (DynamoDB conditional write, `DailyJobLimit` parameter, default 50 per UTC day, returns 429), and API Gateway throttling. Uploads use a presigned POST, so S3 itself rejects files over 3.5 MiB. The invite code is a speed bump kept in the browser's localStorage, not real authentication; per-user auth is not built.
+The full list with context is in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
-### Why async, not synchronous
+### Async jobs instead of one synchronous call
+The pipeline (vision, comps, two listing generations) takes 8 to 15 seconds or more, and API Gateway gives up at 29. `POST /jobs` returns immediately, the client uploads to S3, a queue-triggered worker does the work, and the client polls `GET /jobs/{id}`. The cost is more moving parts and a polling client. Alternatives I considered were WebSockets or server-sent events (push instead of poll) and Step Functions.
 
-The pipeline (vision + pricing + two listing generations) takes 8-15+ seconds. API Gateway's synchronous limits and Lambda's per-request model don't hold an open connection well for that long. `POST /jobs` returns immediately with a presigned upload URL; the client uploads directly to S3, and a queue-triggered worker does the real work. The client polls for completion.
+### Presigned POST uploads with a size cap
+A presigned URL lets the browser upload one object to S3 without AWS credentials. I used presigned *POST* instead of PUT because a POST policy can include `content-length-range`, so S3 itself rejects anything over 3,670,016 bytes (3.5 MiB). That is under Bedrock's image limit, which measures the base64 size against 5 MiB. The frontend has to send the returned fields as form fields, which was an easy bug to hit.
 
-### Why idempotency keys on posting
+### Invite code, session tokens and a daily cap
+Every job costs Bedrock tokens, so a public endpoint is a way for strangers to run up my bill.
+- **Invite code to session token.** The code is typed once at `POST /session`. The server returns a 12-hour token of the form `expiry.signature`, where the signature is an HMAC-SHA256 of the expiry. The server can verify it without a database lookup, and the browser keeps only the token in `sessionStorage`, never the code. The code is rotated on a schedule, and because the signing key is derived from it, rotation invalidates every token at once. Comparisons use `hmac.compare_digest`.
+- **Two daily caps.** One counter per client per UTC day (default 10) and one global counter (default 50). Both are updated in a single DynamoDB transaction, using a conditional `ADD`, so concurrent requests cannot both take the last slot and a request rejected by one counter does not use up the other. Rows expire through a TTL attribute. Going over returns 429.
+- **Other layers.** API Gateway throttling and the S3 size cap.
 
-A retried `POST /admin/post-to-ebay` call (client timeout, flaky network) could otherwise create a duplicate live eBay listing, and eBay penalizes accounts for duplicates. A conditional DynamoDB write claims the request before calling eBay; a repeated call with the same key returns the cached result instead of posting again.
+Tradeoff: stateless tokens cannot be revoked one by one, and the whole scheme is a shared secret. Real per-user accounts (Cognito, or per-user hashed codes) were considered and deferred.
 
-### Why the demo's posting button is disabled
+### Retrying DynamoDB `TransactionConflict`
+When the frontend uploads several photos at once, parallel `POST /jobs` calls touch the same cap counters, and DynamoDB cancels overlapping transactions with `TransactionConflict`. These used to surface as 500s. `create_job` now retries only that specific cancellation reason a few times. A real cap breach (429) or any other error is not retried.
 
-Live posting needs an authenticated admin API key. Shipping that key in client-side JS would let anyone who opens dev tools post live listings under a real eBay seller account. The demo shows the full review/edit/confirm flow and stops short of the live call, the mechanism is real and tested, just not exposed publicly.
+### CloudFront with Origin Access Control
+S3 website endpoints speak only HTTP, so the demo is served through CloudFront. The distribution reads the demo bucket through its REST endpoint with Origin Access Control, so CloudFront signs its requests and the bucket policy can allow only that one distribution. The bucket stays private and the CloudFront-to-S3 hop is HTTPS. The bucket was created outside the stack, so its bucket policy is a manual step documented in [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
 ### Observability
-
-- **Structured logs:** every Lambda writes one JSON object per line. Each line carries `request_id` (the Lambda invocation) and, once known, `job_id`, so one job can be followed across `create_job`, `process_job` and `get_job`. In CloudWatch Logs Insights:
+- **Structured logs.** Every Lambda writes one JSON object per line with `request_id` and, once known, `job_id`, so one job can be followed across functions. In CloudWatch Logs Insights:
   ```
   fields @timestamp, event, level, error
   | filter job_id = "<job id>"
   | sort @timestamp asc
   ```
-- **Metrics:** written as CloudWatch Embedded Metric Format lines, so they need no extra permissions. Namespace `Flipr`, dimension `Environment`: `JobsStarted`, `JobsCompleted`, `JobsFailed`, and `BedrockLatencyMs` (also dimensioned by `Operation`, `vision` or `listing`, one data point per Bedrock call).
-- **Alarm:** `flipr-failed-jobs-<env>` goes off when 3 or more jobs fail within 5 minutes and posts to the SNS topic `flipr-alarms-<env>`. Pass `AlarmEmail=you@example.com` at deploy time to get an email; the subscription needs a confirmation click. With no address the alarm still changes state in the CloudWatch console but notifies no one.
-- **Not covered:** there is no dashboard, no alarm on the dead-letter queue (see above for when messages reach it), and no tracing.
+- **Metrics.** CloudWatch Embedded Metric Format lines, which need no extra client or IAM permission. Namespace `Flipr`: `JobsStarted`, `JobsCompleted`, `JobsFailed` and `BedrockLatencyMs`.
+- **Alarm.** `flipr-failed-jobs-<env>` fires when 3 or more jobs fail within 5 minutes and posts to an SNS topic. Pass `AlarmEmail=you@example.com` at deploy time to get an email. The alarm watches a metric, not the dead-letter queue, because the worker catches its own errors and failed jobs never reach the queue.
+
+### Idempotent eBay posting
+A retried `POST /admin/post-to-ebay` could create a duplicate live listing, which eBay penalizes. A conditional DynamoDB write claims the request key before calling eBay, and a repeat with the same key returns the cached result. Token refresh is lazy, with a distributed lock via a conditional write, because eBay access tokens last about two hours and a daily cron raced.
+
+### Why the demo's posting button is disabled
+Live posting needs an admin API key. Shipping that key in client-side JavaScript would let anyone with dev tools post listings under a real seller account. The demo shows the full review flow and stops before the live call.
 
 ---
 
 ## Tech stack
 
-| Layer              | Technology                                            |
-| ------------------ | ------------------------------------------------------ |
+| Layer              | Technology                                              |
+| ------------------ | ------------------------------------------------------- |
 | Compute            | AWS Lambda (Python 3.14)                                |
-| API                | API Gateway (REST)                                       |
-| Async processing   | SQS + dead-letter queue                                  |
-| AI / Vision        | AWS Bedrock, Claude Sonnet 4.5 (Converse API)             |
-| Content safety     | AWS Bedrock Guardrails                                    |
-| Image storage      | S3 (presigned uploads, bypasses the API server)           |
-| Job / token state  | DynamoDB (3 tables: jobs, eBay tokens, rate limits)        |
-| Pricing data       | eBay Browse API (active listings; asking prices)             |
-| eBay posting       | eBay Sell API (Inventory to Offer to Publish)               |
-| Secrets            | SSM Parameter Store                                          |
-| IaC                | AWS SAM / CloudFormation                                       |
-| Local dev API      | FastAPI (async), for the batch/sync dev workflow only            |
+| API                | API Gateway (REST) with stage throttling                |
+| Async processing   | SQS + dead-letter queue                                 |
+| AI / vision        | AWS Bedrock, Claude Sonnet 4.5 (Converse API)           |
+| Content safety     | Bedrock Guardrails (optional, off by default)           |
+| Image storage      | S3 (presigned POST uploads)                             |
+| Job and token state | DynamoDB (jobs, eBay tokens, rate limits)              |
+| Pricing data       | eBay Browse API (active listings, asking prices)        |
+| eBay posting       | eBay Sell API (inventory item, offer, publish)          |
+| Frontend hosting   | CloudFront + private S3 bucket (Origin Access Control)  |
+| Frontend           | Single `index.html`, React via UMD, no build step       |
+| Config and secrets | SSM Parameter Store, environment variables              |
+| Observability      | JSON logs, CloudWatch EMF metrics, CloudWatch alarm + SNS |
+| IaC                | AWS SAM / CloudFormation                                |
+| CI                 | GitHub Actions: ruff, cfn-lint, pytest                  |
+| Local dev API      | FastAPI, for local development only                     |
 
 ---
 
@@ -151,11 +189,13 @@ Early versions of Flipr explored cross-marketplace pricing by scraping Mercari, 
 
 ---
 
-## Local setup (FastAPI dev server)
+---
 
-The deployed product is Lambda; this is for local development and testing the pipeline without a full AWS deploy.
+## Run locally
 
-**Prerequisites:** Python 3.11+, AWS account with S3 + DynamoDB + Bedrock access, eBay developer account.
+The deployed product is Lambda. The FastAPI server below is for trying the pipeline without a full AWS deploy.
+
+**Prerequisites:** Python 3.11+, an AWS account with S3, DynamoDB and Bedrock access (credentials come from the standard AWS credential chain), and an eBay developer account.
 
 ```bash
 git clone https://github.com/avnippan/flipr.git
@@ -165,45 +205,52 @@ python -m venv venv
 source venv/bin/activate   # Windows: venv\Scripts\activate
 
 pip install -r requirements.txt
-cp .env.example .env       # fill in your keys
+cp .env.example .env       # fill in your values
 
 uvicorn main:app --reload
 ```
 
-API at `http://localhost:8000`, interactive docs at `/docs`.
+API at `http://localhost:8000`, interactive docs at `/docs`. The frontend is `index.html` at the repo root; it needs no build step.
 
----
-
-## Tests and CI
+### Tests and CI
 
 ```bash
-pip install -r backend/requirements.txt ruff cfn-lint
-ruff check .                         # lint: syntax errors, undefined names, unused imports
-cfn-lint template.yaml               # lint the CloudFormation template
-PYTHONPATH=backend pytest tests/unit # unit tests, no AWS calls
+pip install -r backend/requirements.txt ruff cfn-lint pytest
+ruff check .                          # lint: real bugs only
+cfn-lint template.yaml                # lint the CloudFormation template
+PYTHONPATH=backend pytest tests/unit  # unit tests, no AWS calls
 ```
 
-GitHub Actions runs these three checks on every push and pull request (`.github/workflows/ci.yml`). The tests in `tests/integration` can call real AWS, so CI does not run them.
+GitHub Actions runs these three checks on every push and pull request. Tests in `tests/integration` can call real AWS, so CI does not run them.
 
----
+## Deploy to AWS
 
-## Deploying to AWS
-
-See [`DEPLOYMENT.md`](./DEPLOYMENT.md) for the full SAM/CloudFormation deploy process, including SSM parameter setup.
+[`DEPLOYMENT.md`](DEPLOYMENT.md) has the full process, including the SSM parameters to create first and the manual bucket-policy step for CloudFront. In short:
 
 ```bash
 sam build
 sam deploy --config-file samconfig.dev.toml
 ```
 
+Then upload the frontend and invalidate the CloudFront cache (commands in `DEPLOYMENT.md`). Always run `sam build` before `sam deploy`, because deploy ships whatever is in `.aws-sam/build`.
+
 ---
 
-## Sprint history
+## What I learned
 
-**Sprints 1-5** — Batch processing, S3 presigned uploads, eBay Browse API pricing with fallback queries, DynamoDB job persistence, eBay Sell API direct posting, cross-market scraper research (later archived, see note above).
+- **Design around the limits.** API Gateway's 29-second timeout and Bedrock's image size limit shaped the async design and the 3.5 MiB cap more than any preference did.
+- **Cost is a security problem.** For a public demo backed by a paid model, the realistic threat is a large bill, not data theft. That led to the invite code, session tokens, two caps and throttling, and to doing the cap update atomically in DynamoDB instead of read-then-write.
+- **Say what the data is.** eBay will not give me sold prices. I relabeled the README, UI and prompts as "asking prices" rather than overclaim. I also found my own docs claimed failed jobs reached the dead-letter queue when the worker catches its errors first, so the alarm now watches a metric.
+- **Remove a shortcut and test for it.** I had disabled TLS certificate verification to work around antivirus software on my machine. I removed it, added a unit test that fails if the bypass returns, and documented using a CA bundle for local setups instead.
+- **Status codes are part of the contract.** Malformed JSON to `POST /session` returned 500, which looks like an outage. It now returns 400.
+- **Concurrency bugs only show up under concurrency.** Uploading several photos at once exposed DynamoDB transaction conflicts that single requests never hit.
+- **Public git history is permanent.** An old bucket name containing my AWS account ID is in commit history. Rewriting history does not truly remove it once public, so the lesson is to keep identifiers out of commits from the start.
+- **Next steps if this were a product.** Real per-user authentication, WAF or per-user caps, Secrets Manager, a sold-price data source, and an eval set for the extraction step.
 
-**Sprint 6** — Migrated from OpenAI to AWS Bedrock (Claude Sonnet 4.5, Converse API), added Bedrock Guardrails, cross-region inference.
+## Project history
 
-**Sprint 6C** — Migrated to a fully async, event-driven Lambda architecture: presigned S3 + SQS replacing the synchronous endpoint, idempotent eBay posting via conditional DynamoDB writes, lazy OAuth token refresh with a distributed lock (replacing a racy daily cron), marketplace-agnostic token schema, dev/prod stack separation, externalized model configuration. Deployed live to AWS. Frontend rebuilt: batch scan history (localStorage), per-field editable listings with an explicit review/confirm state, per-platform pricing reflecting real fee structures, and a redesigned interface.
+Early versions explored cross-marketplace price scraping, which I archived (see the note above). The project then moved from OpenAI to AWS Bedrock, and from a synchronous endpoint to the async, queue-based design, followed by abuse protection, HTTPS through CloudFront, CI and observability. [`docs/DECISIONS.md`](docs/DECISIONS.md) records the reasoning behind each.
 
-**Planned** — Real per-user eBay OAuth and live posting (currently deliberately deferred, no auth layer exists yet, and building one has no current use case beyond this single-user demo). Multi-photo-per-item uploads (front/back/tag), using Bedrock's multi-image input to improve identification accuracy.
+## License
+
+MIT, see [`LICENSE`](LICENSE).

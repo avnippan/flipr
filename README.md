@@ -130,8 +130,7 @@ backend/
     |   |-- process_job.py      # SQS-triggered: vision -> pricing -> listings
     |   |-- get_job.py          # GET /jobs/{id}
     |   |-- post_to_ebay.py     # POST /admin/post-to-ebay (idempotent, rate-limited)
-    |   |-- refresh_ebay_token.py  # Weekly cron -- monitors refresh-token expiry
-    |   `-- analyze_item.py     # Deprecated synchronous path, kept for reference; its API route is removed
+    |   `-- refresh_ebay_token.py  # Weekly cron -- logs a critical warning when the refresh token nears expiry (no alert is sent yet)
     |-- services/
     |   |-- bedrock_vision.py   # Item identification
     |   |-- bedrock_listing.py  # Listing generation (eBay/Poshmark), routes to listing.py

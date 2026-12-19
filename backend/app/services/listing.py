@@ -7,6 +7,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 
 from app.config import settings
 from app.models.item import ItemMetadata, CompResult, ListingDraft
+from app.services.errors import PhotoRefused
 
 logger = structlog.get_logger(__name__)
 client = None
@@ -515,6 +516,11 @@ async def draft_listings(item: ItemMetadata, comps: CompResult) -> list[ListingD
             drafts.append(result)
 
     if not drafts:
+        # If every platform was refused, surface that (not a generic failure)
+        # so the worker can show the "can't be listed" message.
+        refusals = [r for r in results if isinstance(r, PhotoRefused)]
+        if refusals:
+            raise refusals[0]
         raise RuntimeError("All listing drafts failed — no usable output")
 
     return drafts

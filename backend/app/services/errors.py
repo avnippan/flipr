@@ -5,7 +5,17 @@ GUARDRAIL_SENSITIVE_INFO = "sensitive_info"
 GUARDRAIL_OTHER = "other"
 
 
-class GuardrailBlocked(Exception):
+# Stored on the job as `error_code` so the frontend can tell "this photo can
+# never be listed" apart from "something broke, try again".
+ERROR_CODE_PHOTO_REFUSED = "photo_refused"
+
+
+class PhotoRefused(Exception):
+    """The model or a guardrail declined to process this photo. Retrying the
+    same photo will not help."""
+
+
+class GuardrailBlocked(PhotoRefused):
     """Bedrock Guardrails intervened. `category` is one of the GUARDRAIL_* values."""
 
     def __init__(self, category: str = GUARDRAIL_OTHER):
@@ -46,3 +56,13 @@ def guardrail_category(trace: dict | None) -> str:
     if _policy_blocked(trace, "contentPolicy"):
         return GUARDRAIL_MODERATION
     return GUARDRAIL_OTHER
+
+
+def is_refusal_text(text: str) -> bool:
+    """True when a model reply has no JSON object at all.
+
+    We ask for JSON only. When Claude declines a photo it answers in plain
+    prose ("I can't help with this image..."), which has no `{`. A malformed
+    but real JSON reply still contains `{`, so it stays a parse error.
+    """
+    return "{" not in text

@@ -55,7 +55,7 @@ Parameters:
     Description: Email address for the failed-jobs alarm. Leave empty to create the alarm without notifications.
   BedrockModelId:
     Type: String
-    Default: us.anthropic.claude-sonnet-5-5
+    Default: us.anthropic.claude-sonnet-4-6
   BedrockGuardrailId:
     Type: String
     Default: ""
@@ -322,8 +322,8 @@ Resources:
               # permission on the profile itself and on the underlying model in
               # every Region the profile can route to (hence the * Region).
               Resource:
-                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-5-5
-                - arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5
+                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-4-6
+                - arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-6
 
   GetJobFunction:
     Type: AWS::Serverless::Function

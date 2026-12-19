@@ -9,7 +9,13 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 from app.config import settings
 from app.core.observability import emit_metric
 from app.models.item import ItemMetadata
-from app.services.errors import GUARDRAIL_OTHER, GuardrailBlocked, guardrail_category
+from app.services.errors import (
+    GUARDRAIL_OTHER,
+    GuardrailBlocked,
+    PhotoRefused,
+    guardrail_category,
+    is_refusal_text,
+)
 from app.services.retry_utils import _is_transient_bedrock_error
 from app.services.vision import VISION_PROMPT
 
@@ -116,6 +122,12 @@ class BedrockVisionService:
             logger.warning("bedrock_vision_guardrail_block", category=category)
             raise GuardrailBlocked(category)
 
+        # Bedrock can also stop a reply for its own safety filter or because
+        # the model declined. Neither is fixed by retrying the same photo.
+        if response.get("stopReason") in ("content_filtered", "refusal"):
+            logger.warning("bedrock_vision_refused", stop_reason=response["stopReason"])
+            raise PhotoRefused()
+
         return response["output"]["message"]["content"][0]["text"]
 
     async def analyze_image(
@@ -150,6 +162,11 @@ class BedrockVisionService:
                 log.warning("bedrock_vision_guardrail_blocked", response=raw_text)
                 raise GuardrailBlocked(GUARDRAIL_OTHER)
             
+            # Claude declining a photo comes back as plain prose, not JSON.
+            if is_refusal_text(raw_text):
+                log.warning("bedrock_vision_model_refused", response=raw_text[:200])
+                raise PhotoRefused()
+
             clean_json = _strip_json_markdown(raw_text)
             result = ItemMetadata(**json.loads(clean_json))
             

@@ -9,7 +9,13 @@ from botocore.exceptions import ClientError
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception
 
 from app.core.observability import configure_logging, emit_metric, start_request
-from app.services.errors import GUARDRAIL_MODERATION, GUARDRAIL_SENSITIVE_INFO, GuardrailBlocked
+from app.services.errors import (
+    ERROR_CODE_PHOTO_REFUSED,
+    GUARDRAIL_MODERATION,
+    GUARDRAIL_SENSITIVE_INFO,
+    GuardrailBlocked,
+    PhotoRefused,
+)
 from app.services.retry_utils import _is_missing_object
 from app.services.vision import analyze_image
 from app.services.pricing import fetch_comps
@@ -38,8 +44,10 @@ MAX_IMAGE_BYTES = 3_670_016
 PHOTO_TOO_LARGE_MSG = "Photo too large. Please retry with a smaller photo."
 PHOTO_UNREADABLE_MSG = "We couldn't read that photo. Please try a different one."
 GENERIC_ERROR_MSG = "Something went wrong processing that photo. Please try again."
+# Shown when the model itself declines a photo (no guardrail category).
+PHOTO_REFUSED_MSG = "This photo can't be listed because it appears to contain prohibited content."
 GUARDRAIL_MESSAGES = {
-    GUARDRAIL_MODERATION: "This photo was flagged by content moderation. Please try a different photo.",
+    GUARDRAIL_MODERATION: PHOTO_REFUSED_MSG,
     GUARDRAIL_SENSITIVE_INFO: "This photo contains information we can't process. Please try a different photo.",
 }
 GUARDRAIL_OTHER_MSG = "This photo couldn't be processed due to a content restriction. Please try a different photo."
@@ -55,6 +63,8 @@ def _user_message(exc: Exception) -> str:
         return PHOTO_TOO_LARGE_MSG
     if isinstance(exc, GuardrailBlocked):
         return GUARDRAIL_MESSAGES.get(exc.category, GUARDRAIL_OTHER_MSG)
+    if isinstance(exc, PhotoRefused):
+        return PHOTO_REFUSED_MSG
     if isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == "ValidationException":
         return PHOTO_UNREADABLE_MSG
     return GENERIC_ERROR_MSG
@@ -138,7 +148,8 @@ def handler(event, context):
         except Exception as e:
             log.error("job_failed", error=str(e), error_type=type(e).__name__)
             emit_metric("JobsFailed", 1)
-            _update_job(table, job_id, {
-                "status": "failed",
-                "error": _user_message(e),
-            })
+            updates = {"status": "failed", "error": _user_message(e)}
+            if isinstance(e, PhotoRefused):
+                # Tells the frontend not to offer a retry for this photo.
+                updates["error_code"] = ERROR_CODE_PHOTO_REFUSED
+            _update_job(table, job_id, updates)

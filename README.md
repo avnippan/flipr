@@ -34,7 +34,7 @@ Posting to eBay through the Sell API is implemented (idempotent, rate-limited) b
 - **Poshmark price is a heuristic.** It is the eBay figure plus 10%, disclosed on screen. It is not Poshmark data.
 - **The invite code is not real authentication.** It limits casual abuse of a public demo. There are no per-user accounts.
 - **Client identity for the per-client cap is the IP address.** People behind one network share a quota, and an attacker can rotate IPs.
-- **Bedrock Guardrails are optional.** The template accepts a guardrail ID, but it defaults to empty, so they are off unless you configure one.
+- **Bedrock Guardrails are on by default.** The template creates a guardrail with hate and violence filters (text and images) and attaches it to every model call. Set `EnableGuardrail=false` to turn it off, or pass `BedrockGuardrailId` to use your own. A refused photo fails with a clear message and no retry.
 - **No live eBay posting in the demo.** eBay restricts the values allowed for apparel Size, and the poster currently sends free text, so posting needs more work before real use.
 - Single region, no tracing, no dashboard, and no alarm on the dead-letter queue.
 
@@ -135,7 +135,7 @@ Live posting needs an admin API key. Shipping that key in client-side JavaScript
 | API                | API Gateway (REST) with stage throttling                |
 | Async processing   | SQS + dead-letter queue                                 |
 | AI / vision        | AWS Bedrock, Claude Sonnet 4.5 (Converse API)           |
-| Content safety     | Bedrock Guardrails (optional, off by default)           |
+| Content safety     | Bedrock Guardrails (hate and violence filters, on)       |
 | Image storage      | S3 (presigned POST uploads)                             |
 | Job and token state | DynamoDB (jobs, eBay tokens, rate limits)              |
 | Pricing data       | eBay Browse API (active listings, asking prices)        |

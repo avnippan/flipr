@@ -49,6 +49,7 @@ def handler(event, context):
             "comps": json.loads(item["comps"]) if item.get("comps") else None,
             "listings": json.loads(item["listings"]) if item.get("listings") else None,
             "error": item.get("error"),
+            "error_code": item.get("error_code"),
             "marketplace": item.get("marketplace", "ebay"),
         })
 

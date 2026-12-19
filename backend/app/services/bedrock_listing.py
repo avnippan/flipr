@@ -9,6 +9,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 from app.config import settings
 from app.core.observability import emit_metric
 from app.models.item import ItemMetadata, CompResult, ListingDraft
+from app.services.errors import GUARDRAIL_OTHER, GuardrailBlocked, guardrail_category
 from app.services.retry_utils import _is_transient_bedrock_error
 from app.services.listing import _build_prompt, _get_system_prompt, _validate_listing, score_listing
 
@@ -73,7 +74,7 @@ class BedrockListingService:
             
             if "guardrail" in error_msg.lower():
                 logger.warning("bedrock_listing_guardrail_block", error=error_msg)
-                raise ValueError("Unable to generate listing due to content policy.")
+                raise GuardrailBlocked(GUARDRAIL_OTHER)
             
             logger.error(
                 "bedrock_listing_client_error",
@@ -81,6 +82,11 @@ class BedrockListingService:
                 error=error_msg,
             )
             raise
+
+        if response.get("stopReason") == "guardrail_intervened":
+            category = guardrail_category(response.get("trace"))
+            logger.warning("bedrock_listing_guardrail_block", category=category)
+            raise GuardrailBlocked(category)
 
         return response["output"]["message"]["content"][0]["text"]
 
@@ -101,7 +107,7 @@ class BedrockListingService:
             # Check for guardrail block message
             if "content policy restrictions" in raw_text.lower():
                 log.warning("bedrock_listing_guardrail_blocked", response=raw_text)
-                raise ValueError(raw_text)  # Return the guardrail message directly
+                raise GuardrailBlocked(GUARDRAIL_OTHER)
             
             clean_json = _strip_json_markdown(raw_text)
             draft = ListingDraft(**json.loads(clean_json))

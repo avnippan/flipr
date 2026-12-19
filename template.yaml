@@ -30,6 +30,19 @@ Parameters:
   EbayMerchantLocationKey:
     Type: AWS::SSM::Parameter::Value<String>
     Default: /flipr/ebay-merchant-location-key
+  EbayOAuthEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Feature flag for the per-seller eBay sign-in endpoints. While "false" they answer 404 and nothing else changes.
+  EbayRuName:
+    Type: String
+    Default: ""
+    Description: The RuName eBay gave you for the production keyset (a name, not a URL, and not a secret). Needed only when EbayOAuthEnabled is true.
+  EbayConnectReturnUrl:
+    Type: String
+    Default: ""
+    Description: Page to send the seller back to after eBay sign-in (the demo URL). Empty shows a plain "you can close this tab" message.
   ApiKey:
     Type: AWS::SSM::Parameter::Value<String>
     Default: /flipr/api-key
@@ -90,6 +103,10 @@ Globals:
         EBAY_RETURN_POLICY_ID: !Ref EbayReturnPolicyId
         EBAY_MERCHANT_LOCATION_KEY: !Ref EbayMerchantLocationKey
         API_KEY: !Ref ApiKey
+        EBAY_OAUTH_ENABLED: !Ref EbayOAuthEnabled
+        EBAY_RU_NAME: !Ref EbayRuName
+        EBAY_CONNECT_RETURN_URL: !Ref EbayConnectReturnUrl
+        EBAY_TOKEN_KMS_KEY_ID: !Ref EbayTokenKey
 
 Resources:
 
@@ -148,6 +165,26 @@ Resources:
           KeyType: HASH
         - AttributeName: SK
           KeyType: RANGE
+      # Single-use OAuth "state" rows expire on their own (see ebay_token_store.py)
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # Encrypts sellers' eBay tokens before they are written to the TokensTable
+  EbayTokenKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub Encrypts eBay OAuth tokens (flipr ${Environment})
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: "*"
 
   RateLimitsTable:
     Type: AWS::DynamoDB::Table
@@ -365,6 +402,53 @@ Resources:
             TableName: !Ref TokensTable
         - DynamoDBCrudPolicy:
             TableName: !Ref RateLimitsTable
+        - KMSDecryptPolicy:
+            KeyId: !Ref EbayTokenKey
+        - KMSEncryptPolicy:
+            KeyId: !Ref EbayTokenKey
+
+  # eBay sign-in. Both answer 404 until EbayOAuthEnabled is "true".
+  EbayConnectFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub flipr-ebay-connect-${Environment}
+      CodeUri: backend/
+      Handler: app.lambda_handlers.ebay_connect.handler
+      Description: Start eBay sign-in (session token required); returns the eBay consent URL
+      Timeout: 10
+      Events:
+        EbayConnect:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /ebay/connect
+            Method: POST
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TokensTable
+        - SSMParameterReadPolicy:
+            ParameterName: flipr/invite-code
+
+  EbayCallbackFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub flipr-ebay-callback-${Environment}
+      CodeUri: backend/
+      Handler: app.lambda_handlers.ebay_callback.handler
+      Description: eBay redirects the seller's browser here after they approve access
+      Timeout: 20
+      Events:
+        EbayCallback:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /ebay/callback
+            Method: GET
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TokensTable
+        - KMSEncryptPolicy:
+            KeyId: !Ref EbayTokenKey
 
   RefreshEbayTokenFunction:
     Type: AWS::Serverless::Function
@@ -511,6 +595,9 @@ Resources:
 # ── Outputs ───────────────────────────────────────────────────────────────────
 
 Outputs:
+  EbayCallbackUrl:
+    Description: Give this to eBay as the "Auth accepted URL" of your RuName
+    Value: !Sub https://${FlipApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Stage}/ebay/callback
   ApiUrl:
     Description: API Gateway endpoint URL
     Value: !Sub https://${FlipApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Stage}

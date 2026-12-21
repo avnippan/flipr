@@ -513,6 +513,19 @@ Resources:
         - KMSEncryptPolicy:
             KeyId: !Ref EbayTokenKey
 
+  # Downloads eBay's apparel category tree into S3. Run by hand: aws lambda invoke --function-name flipr-sync-category-tree-<env> --payload '{}' out.json
+  SyncCategoryTreeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub flipr-sync-category-tree-${Environment}
+      CodeUri: backend/
+      Handler: app.lambda_handlers.sync_category_tree.handler
+      Description: Download a marketplace's category tree and item specifics into S3 (manual run)
+      Timeout: 900
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref ImagesBucket
+
   RefreshEbayTokenFunction:
     Type: AWS::Serverless::Function
     Properties:

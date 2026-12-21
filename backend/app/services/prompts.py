@@ -8,9 +8,9 @@ Rules for editing this file:
 """
 
 PROMPT_VERSIONS = {
-    "vision": "vision-v2",
-    "listing_poshmark": "listing-poshmark-v2",
-    "listing_ebay": "listing-ebay-v1",
+    "vision": "vision-v3",
+    "listing_poshmark": "listing-poshmark-v3",
+    "listing_ebay": "listing-ebay-v2",
 }
 
 
@@ -23,6 +23,10 @@ hats, scarves, bags, belts, and so on. Do not assume it is a shirt.
 
 Rules:
 - brand: Look carefully for logos, tags, stitching, hardware. Return null if not visible — do not guess.
+- category: Pick the one best fit. tops = tees, shirts, sweaters, hoodies. bottoms = jeans, pants,
+  shorts, skirts. outerwear = jackets, coats, vests. dresses = dresses and jumpsuits. footwear =
+  shoes and boots. headwear = hats, caps, beanies. accessories = scarves, belts, bags, gloves.
+  other = anything that fits none of these.
 - item_type: Be specific. "denim jacket" not "jacket". "graphic tee" not "shirt".
   "wide-leg corduroy pants" not "pants". "wool beanie" not "hat". "plaid wool scarf" not "scarf".
 - condition: Assess based on visible wear, stains, fading, damage. Return null if condition isn't assessable.
@@ -43,6 +47,7 @@ JSON_SCHEMA_HINT = """
 Return ONLY a JSON object with exactly these fields (no markdown, no extra text):
 {
   "brand": null or "string",
+  "category": one of "tops", "bottoms", "outerwear", "dresses", "footwear", "headwear", "accessories", "other",
   "item_type": "string (required, e.g. 'denim jacket', 'graphic tee', 'cargo pants', 'wool beanie')",
   "color": null or "string",
   "size": null or "string",
@@ -183,3 +188,104 @@ Listing:
   "platform": "ebay"
 }
 """
+
+
+# ---------------------------------------------------------------------------
+# 2b. EXAMPLES BY CATEGORY — one worked example per category and marketplace.
+# The tops examples are the longer ones above. These are written for this
+# project as illustrations of format and tone; the items are made up.
+# ---------------------------------------------------------------------------
+
+import json as _json  # noqa: E402
+
+_EXAMPLE_ITEMS = {
+    "bottoms": {
+        "item": "Levi's 501 jeans, dark wash, cotton denim, 32x30, good condition, light fading at knees",
+        "title": "Levi's 501 Original Fit Jeans Dark Wash 32x30 Cotton",
+        "poshmark_title": "Levi's 501 Dark Wash Jeans 32x30",
+        "description": "Classic 501 straight leg in a dark wash. 32 waist, 30 inseam. Button fly works smoothly. Light fading at the knees and a little wear at the hem, no rips or stains.",
+        "price": 28.0,
+        "ebay_category": "Men's Jeans",
+        "poshmark_category": "Men's Jeans",
+        "hashtags": ["#Levis", "#501", "#denim", "#jeans", "#thrifted"],
+        "specifics": {"Brand": "Levi's", "Color": "Dark Wash", "Size": "32", "Inseam": "30", "Material": "100% Cotton", "Style": "Straight Leg"},
+    },
+    "outerwear": {
+        "item": "Carhartt canvas work jacket, brown, cotton duck, L, good condition, blanket lining",
+        "title": "Carhartt Canvas Work Jacket Brown Blanket Lined L",
+        "poshmark_title": "Carhartt Brown Canvas Work Jacket L",
+        "description": "Heavy brown canvas Carhartt work jacket with a blanket lining. Size L. Zipper runs smoothly and all pockets are intact. Fading at the cuffs and collar from real wear, no tears.",
+        "price": 54.0,
+        "ebay_category": "Men's Coats, Jackets & Vests",
+        "poshmark_category": "Men's Jackets & Coats",
+        "hashtags": ["#Carhartt", "#workwear", "#canvas", "#jacket", "#thrifted"],
+        "specifics": {"Brand": "Carhartt", "Color": "Brown", "Size": "L", "Material": "Cotton Duck Canvas", "Lining": "Blanket"},
+    },
+    "dresses": {
+        "item": "Reformation floral midi dress, green, viscose, size 6, excellent condition, side zip",
+        "title": "Reformation Floral Midi Dress Green Viscose Size 6",
+        "poshmark_title": "Reformation Green Floral Midi Dress 6",
+        "description": "Green floral midi dress with a side zip. Size 6, viscose. No stains, snags or pulls, hem is clean.",
+        "price": 42.0,
+        "ebay_category": "Women's Dresses",
+        "poshmark_category": "Women's Dresses",
+        "hashtags": ["#Reformation", "#floral", "#midi", "#dress", "#gentlyused"],
+        "specifics": {"Brand": "Reformation", "Color": "Green", "Size": "6", "Material": "Viscose", "Dress Length": "Midi"},
+    },
+    "footwear": {
+        "item": "Nike Air Max 90 sneakers, white and grey, US men's 10, good condition, light creasing",
+        "title": "Nike Air Max 90 Sneakers White Grey Men's US 10",
+        "poshmark_title": "Nike Air Max 90 White Grey Sneakers 10",
+        "description": "White and grey Air Max 90 in men's US 10. Light creasing across the toe box and some sole wear on the heels. Air units hold, no cracks. Insoles show normal wear.",
+        "price": 58.0,
+        "ebay_category": "Men's Athletic Shoes",
+        "poshmark_category": "Men's Sneakers",
+        "hashtags": ["#Nike", "#airmax90", "#sneakers", "#nikeairmax", "#thrifted"],
+        "specifics": {"Brand": "Nike", "Color": "White/Grey", "US Shoe Size": "10", "Style": "Sneaker", "Model": "Air Max 90"},
+    },
+    "headwear": {
+        "item": "Patagonia fleece beanie, navy, polyester fleece, one size, good condition",
+        "title": "Patagonia Fleece Beanie Navy One Size Polyester",
+        "poshmark_title": "Patagonia Navy Fleece Beanie",
+        "description": "Navy fleece beanie with the small Patagonia tag. One size, stretches to fit. Light pilling on the cuff, no holes or stains.",
+        "price": 16.0,
+        "ebay_category": "Men's Hats",
+        "poshmark_category": "Men's Hats",
+        "hashtags": ["#Patagonia", "#beanie", "#fleece", "#gorpcore", "#thrifted"],
+        "specifics": {"Brand": "Patagonia", "Color": "Navy", "Material": "Polyester Fleece", "Style": "Beanie"},
+    },
+    "accessories": {
+        "item": "Burberry check wool scarf, camel, wool, good condition, fringed ends",
+        "title": "Burberry Nova Check Wool Scarf Camel Fringed",
+        "poshmark_title": "Burberry Camel Check Wool Scarf",
+        "description": "Camel check wool scarf with fringed ends. Soft hand, no moth holes or stains. Light pilling near one fringe edge. Please see photos for the scarf's length and width.",
+        "price": 48.0,
+        "ebay_category": "Men's Scarves & Wraps",
+        "poshmark_category": "Men's Scarves",
+        "hashtags": ["#Burberry", "#scarf", "#wool", "#nova", "#thrifted"],
+        "specifics": {"Brand": "Burberry", "Color": "Camel", "Material": "Wool", "Pattern": "Check"},
+    },
+}
+
+
+def _render_example(category: str, platform: str) -> str:
+    e = _EXAMPLE_ITEMS[category]
+    listing = {
+        "title": e["poshmark_title"] if platform == "poshmark" else e["title"],
+        "description": e["description"],
+        "suggested_price": e["price"],
+        "category_hint": e["poshmark_category"] if platform == "poshmark" else e["ebay_category"],
+        "hashtags": e["hashtags"] if platform == "poshmark" else [],
+    }
+    if platform == "ebay":
+        listing["item_specifics"] = e["specifics"]
+    listing["platform"] = platform
+    return f"Example — {category}:\nItem: {e['item']}\nListing:\n{_json.dumps(listing, indent=2, ensure_ascii=False)}\n"
+
+
+def examples_for(platform: str, category: str | None) -> str:
+    """Few-shot block for a marketplace and item category (tops by default)."""
+    base = POSHMARK_EXAMPLES if platform == "poshmark" else EBAY_EXAMPLES
+    if category in _EXAMPLE_ITEMS:
+        return base.split("Example 1")[0] + _render_example(category, platform)
+    return base

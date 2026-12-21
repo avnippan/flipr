@@ -7,6 +7,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 
 from app.config import settings
 from app.models.item import ItemMetadata, CompResult, ListingDraft
+from app.services.categories import get_category, marketplace_category
 from app.services.errors import PhotoRefused
 
 logger = structlog.get_logger(__name__)
@@ -19,6 +20,7 @@ from app.services.prompts import (  # noqa: E402,F401
     EBAY_SYSTEM,
     POSHMARK_EXAMPLES,
     POSHMARK_SYSTEM,
+    examples_for,
 )
 
 
@@ -47,53 +49,6 @@ BANNED_PATTERNS = [
 ]
 
 # Category mapping — deterministic, not left to model guesswork
-EBAY_CATEGORY_MAP = {
-    "graphic tee": "Men's T-Shirts",
-    "t-shirt": "Men's T-Shirts",
-    "tee": "Men's T-Shirts",
-    "long sleeve t-shirt": "Men's T-Shirts",
-    "raglan": "Men's T-Shirts",
-    "raglan shirt": "Men's T-Shirts",
-    "crewneck": "Men's T-Shirts",
-    "button-up shirt": "Men's Casual Shirts",
-    "button-up": "Men's Casual Shirts",
-    "plaid button-up shirt": "Men's Casual Shirts",
-    "flannel": "Men's Casual Shirts",
-    "long sleeve shirt": "Men's Casual Shirts",
-    "polo": "Men's Casual Shirts",
-    "hoodie": "Men's Sweats & Hoodies",
-    "sweatshirt": "Men's Sweats & Hoodies",
-    "sweater": "Men's Sweaters",
-    "jacket": "Men's Coats, Jackets & Vests",
-    "coat": "Men's Coats, Jackets & Vests",
-    "pants": "Men's Pants",
-    "jeans": "Men's Jeans",
-    "shorts": "Men's Shorts",
-}
-
-POSHMARK_CATEGORY_MAP = {
-    "graphic tee": "Men's T-Shirts",
-    "t-shirt": "Men's T-Shirts",
-    "tee": "Men's T-Shirts",
-    "long sleeve t-shirt": "Men's T-Shirts",
-    "raglan": "Men's T-Shirts",
-    "raglan shirt": "Men's T-Shirts",
-    "crewneck": "Men's T-Shirts",
-    "button-up shirt": "Men's Shirts",
-    "button-up": "Men's Shirts",
-    "plaid button-up shirt": "Men's Shirts",
-    "flannel": "Men's Shirts",
-    "long sleeve shirt": "Men's Shirts",
-    "polo": "Men's Shirts",
-    "hoodie": "Men's Sweatshirts & Hoodies",
-    "sweatshirt": "Men's Sweatshirts & Hoodies",
-    "sweater": "Men's Sweaters",
-    "jacket": "Men's Jackets & Coats",
-    "coat": "Men's Jackets & Coats",
-    "pants": "Men's Pants",
-    "jeans": "Men's Jeans",
-    "shorts": "Men's Shorts",
-}
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +58,13 @@ POSHMARK_CATEGORY_MAP = {
 def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
     """Build the user prompt for listing generation."""
     details = ", ".join(item.notable_details) if item.notable_details else "none"
-    size_str = item.size if item.size else "size not listed"
+    cat = get_category(item.category)
+    if item.size:
+        size_str = item.size
+    elif cat.sized:
+        size_str = "size not listed"
+    else:
+        size_str = "not applicable (this kind of item is not normally sized)"
     comp_noun = "sold" if comps.data_type == "sold" else "active"
     asking_note = "" if comps.data_type == "sold" else "; asking prices, not confirmed sales"
     comp_summary = (
@@ -112,7 +73,7 @@ def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
         f"${comps.median_price} median"
     )
 
-    examples = POSHMARK_EXAMPLES if platform == "poshmark" else EBAY_EXAMPLES
+    examples = examples_for(platform, item.category)
 
     platform_notes = {
         "poshmark": (
@@ -138,7 +99,7 @@ def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
             "in the item details. Do NOT restate any of these in the description.\n"
             "- Description: prose only — a 1-sentence intro, then a condition paragraph "
             "(wear, flaws, fit notes). Never a bulleted restatement of item_specifics.\n"
-            "- If size is unlisted, end the description with 'Please check photos for measurements'\n"
+            "- If a size is expected but unlisted, end the description with 'Please check photos for measurements'\n"
             "- hashtags must be an empty list []\n"
             "- No marketing language. Facts only.\n"
         ),
@@ -148,6 +109,7 @@ def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
 
 Item details:
 - Brand: {item.brand or "Unknown"}
+- Category: {cat.label}
 - Type: {item.item_type}
 - Color: {item.color or "Unknown"}
 - Size: {size_str}
@@ -208,7 +170,7 @@ def _validate_listing(
             if len(tag) > 1:
                 cleaned.append(tag)
         # Pad to 5 if needed
-        fallbacks = ["#thrifted", "#gentlyused", "#mensclothing", "#vintagestyle", "#unisex"]
+        fallbacks = list(get_category(item.category).fallback_hashtags)
         while len(cleaned) < 5:
             for fb in fallbacks:
                 if fb not in cleaned and len(cleaned) < 5:
@@ -218,18 +180,10 @@ def _validate_listing(
     if platform == "ebay":
         draft.hashtags = []
 
-    # --- Category: override with deterministic mapping ---
-    category_map = POSHMARK_CATEGORY_MAP if platform == "poshmark" else EBAY_CATEGORY_MAP
-    item_type_lower = item.item_type.lower()
-
-    # Try exact match first, then partial match
-    if item_type_lower in category_map:
-        draft.category_hint = category_map[item_type_lower]
-    else:
-        for key, category in category_map.items():
-            if key in item_type_lower:
-                draft.category_hint = category
-                break
+    # --- Category: override with deterministic mapping for this item's category ---
+    mapped = marketplace_category(item.item_type, item.category, platform)
+    if mapped:
+        draft.category_hint = mapped
 
     # Make sure category_hint never contains #
     draft.category_hint = draft.category_hint.replace("#", "")
@@ -243,6 +197,15 @@ def _validate_listing(
     # --- Description: remove banned patterns ---
     for pattern in BANNED_PATTERNS:
         draft.description = re.sub(pattern, "", draft.description, flags=re.IGNORECASE)
+
+    # --- Size: measurement note only for categories that are sized ---
+    cfg = get_category(item.category)
+    if cfg.sized and not item.size and "measurement" not in draft.description.lower():
+        draft.description = draft.description.rstrip() + " " + cfg.measurement_note()
+    if not cfg.sized:
+        draft.description = re.sub(
+            r"\s*Please check photos for measurements\.?", "", draft.description, flags=re.IGNORECASE
+        )
 
     # Clean up double spaces left by removals
     draft.description = re.sub(r"  +", " ", draft.description)
@@ -291,6 +254,16 @@ def score_listing(
         scores["no_markdown"] = 0.0 if has_markdown else 1.0
     else:
         scores["no_markdown"] = 1.0
+
+    # Required item specifics for this category (eBay)
+    if platform == "ebay":
+        required = get_category(item.category).required_specifics
+        present = {k.lower() for k, v in draft.item_specifics.items() if str(v).strip()}
+        if item.size is None:
+            required = tuple(r for r in required if "size" not in r.lower() and r != "Inseam")
+        scores["required_specifics"] = (
+            sum(1 for r in required if r.lower() in present) / len(required) if required else 1.0
+        )
 
     # Category not a hashtag
     scores["category_valid"] = 0.0 if "#" in draft.category_hint else 1.0

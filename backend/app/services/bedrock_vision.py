@@ -17,6 +17,7 @@ from app.services.errors import (
     is_refusal_text,
 )
 from app.services.retry_utils import _is_transient_bedrock_error
+from app.services.categories import infer_category
 from app.services.prompts import JSON_SCHEMA_HINT, VISION_PROMPT
 
 logger = structlog.get_logger(__name__)
@@ -156,6 +157,8 @@ class BedrockVisionService:
 
             clean_json = _strip_json_markdown(raw_text)
             result = ItemMetadata(**json.loads(clean_json))
+            if result.category == "other":
+                result.category = infer_category(result.item_type)
             
             log.info(
                 "bedrock_vision_complete",

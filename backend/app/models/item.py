@@ -14,6 +14,11 @@ class ItemMetadata(BaseModel):
     """
 
     brand: str | None = None
+    # Kind of item; drives per-category listing rules (see services/categories.py).
+    category: Literal[
+        "tops", "bottoms", "outerwear", "dresses",
+        "footwear", "headwear", "accessories", "other",
+    ] = "other"
     item_type: str                    # "denim jacket", "sneakers", "graphic tee"
     color: str | None = None
     size: str | None = None

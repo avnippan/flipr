@@ -29,6 +29,9 @@ _WORDS = {
 }
 
 
+_ONE_SIZE = {"ONE SIZE", "OS", "OSFA", "ONE SIZE FITS ALL", "ONESIZE", "O/S"}
+
+
 def canonical(raw: str | None) -> str | None:
     """Normalise a size to a comparable key, or None if it is not a single clear size.
 
@@ -38,11 +41,15 @@ def canonical(raw: str | None) -> str | None:
         return None
     text = re.sub(r"[-_]+", " ", raw.upper().strip())
     text = re.sub(r"\s+", " ", text)
+    if text == "O/S":
+        return "ONE SIZE"
     if "/" in text or re.search(r"\b(TO|OR)\b", text):  # ranges like M/L, S to M
         return None
     text = text.removeprefix("SIZE ").strip()
     if text in _WORDS:
         return _WORDS[text]
+    if text in _ONE_SIZE:  # hats, scarves, belts, bags
+        return "ONE SIZE"
     if re.fullmatch(r"(XXS|XS|S|M|L|XL|[2-5]XL)", text):
         return text
     if re.fullmatch(r"\d{1,2}(\.\d)?( ?[XW] ?\d{2})?", text):  # 10, 10.5, 34x32

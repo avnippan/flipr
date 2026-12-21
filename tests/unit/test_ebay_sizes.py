@@ -33,7 +33,7 @@ def test_numeric_sizes_match_only_if_the_category_lists_them():
 
 
 def test_unclear_sizes_return_none_so_the_user_is_asked():
-    for raw in ("See measurements in photos", "M/L", "S to M", "One Size Fits All", "", None):
+    for raw in ("See measurements in photos", "M/L", "S to M", "", None):
         assert map_size(raw) is None
 
 
@@ -45,3 +45,11 @@ def test_size_not_allowed_in_category_returns_none():
 def test_every_default_value_maps_to_itself():
     for value in DEFAULT_ALLOWED:
         assert map_size(value) == value
+
+
+def test_one_size_items_match_only_where_the_category_allows_it():
+    # hats, scarves and belts use "One Size"; tops and pants do not
+    assert map_size("OSFA", allowed=["One Size"]) == "One Size"
+    assert map_size("one size fits all", allowed=["S", "M", "One Size"]) == "One Size"
+    assert map_size("O/S", allowed=["One Size"]) == "One Size"
+    assert map_size("One Size") is None  # not in the default letter list

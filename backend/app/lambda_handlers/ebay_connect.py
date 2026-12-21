@@ -3,18 +3,10 @@ import json
 import structlog
 
 from app.core.observability import configure_logging, start_request
-from app.services import ebay_oauth, ebay_token_store, session_token
+from app.services import auth, ebay_oauth, ebay_token_store
 
 configure_logging()
 logger = structlog.get_logger(__name__)
-
-
-def _user_id(event: dict) -> str:
-    """Which Flipr user is asking. Single-user for now (session tokens carry no identity).
-
-    This is the one place to change when per-user login lands.
-    """
-    return "default"
 
 
 def handler(event, context):
@@ -23,10 +15,10 @@ def handler(event, context):
     if not ebay_oauth.is_enabled():
         return _response(404, {"error": "eBay connection is not enabled."})
     try:
-        scheme, _, token = (event.get("headers") or {}).get("Authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not session_token.token_is_valid(token.strip()):
-            return _response(401, {"error": "Missing or invalid session token."})
-        state = ebay_token_store.create_state(_user_id(event))
+        identity = auth.identify(event)
+        if identity is None:
+            return _response(401, {"error": "Not signed in."})
+        state = ebay_token_store.create_state(identity.user_id)
         return _response(200, {"url": ebay_oauth.build_consent_url(state)})
     except Exception as e:
         logger.error("ebay_connect_error", error=str(e))

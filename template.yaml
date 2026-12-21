@@ -43,6 +43,23 @@ Parameters:
     Type: String
     Default: ""
     Description: Page to send the seller back to after eBay sign-in (the demo URL). Empty shows a plain "you can close this tab" message.
+  AppBaseUrl:
+    Type: String
+    Default: ""
+    Description: Public address of the app, like https://dxxxx.cloudfront.net (the DemoUrl output; no trailing slash). Cognito sends people back here after sign-in. Deploy once, read DemoUrl, then redeploy with this set.
+  CognitoDomainPrefix:
+    Type: String
+    Default: flipr-auth-dev
+    Description: Start of the hosted sign-in page address (<prefix>.auth.<region>.amazoncognito.com). Must be unique across AWS and must not contain "aws" or "cognito".
+  GoogleClientId:
+    Type: String
+    Default: ""
+    Description: Client ID of your Google OAuth app. Leave empty to offer email sign-in only.
+  GoogleClientSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Client secret of your Google OAuth app. Leave empty to offer email sign-in only.
   ApiKey:
     Type: AWS::SSM::Parameter::Value<String>
     Default: /flipr/api-key
@@ -78,6 +95,9 @@ Parameters:
 
 Conditions:
   HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+  HasGoogle: !And
+    - !Not [!Equals [!Ref GoogleClientId, ""]]
+    - !Not [!Equals [!Ref GoogleClientSecret, ""]]
 
 Globals:
   Function:
@@ -107,6 +127,10 @@ Globals:
         EBAY_RU_NAME: !Ref EbayRuName
         EBAY_CONNECT_RETURN_URL: !Ref EbayConnectReturnUrl
         EBAY_TOKEN_KMS_KEY_ID: !Ref EbayTokenKey
+        COGNITO_USER_POOL_ID: !Ref UserPool
+        COGNITO_CLIENT_ID: !Ref UserPoolClient
+        COGNITO_DOMAIN: !Sub ${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com
+        APP_BASE_URL: !Ref AppBaseUrl
 
 Resources:
 
@@ -200,6 +224,70 @@ Resources:
       TimeToLiveSpecification:
         AttributeName: ttl
         Enabled: true
+
+  # ── Sign-in (Amazon Cognito) ────────────────────────────────────────────────
+  # People sign in with email or Google on Cognito's hosted page. Retain keeps the
+  # user list if this stack is ever deleted or the pool is replaced.
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub flipr-users-${Environment}
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireUppercase: false
+          RequireSymbols: false
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  GoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: HasGoogle
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Ref GoogleClientSecret
+        authorize_scopes: openid email profile
+      AttributeMapping:
+        email: email
+        username: sub
+
+  # A "public" client (no client secret) that signs in with PKCE, so no secret has to be stored anywhere
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub flipr-web-${Environment}
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs:
+        - !Sub ${AppBaseUrl}/api/auth/callback
+      LogoutURLs:
+        - !Sub ${AppBaseUrl}/
+      SupportedIdentityProviders: !If
+        - HasGoogle
+        - [COGNITO, !Ref GoogleIdentityProvider]
+        - [COGNITO]
+      PreventUserExistenceErrors: ENABLED
+      IdTokenValidity: 12
+      TokenValidityUnits:
+        IdToken: hours
 
   # ── SQS ──────────────────────────────────────────────────────────────────────
 
@@ -407,6 +495,45 @@ Resources:
         - KMSEncryptPolicy:
             KeyId: !Ref EbayTokenKey
 
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub flipr-auth-${Environment}
+      CodeUri: backend/
+      Handler: app.lambda_handlers.auth.handler
+      Description: Flipr sign-in with Cognito and the cookie session (login, callback, me, logout)
+      Timeout: 15
+      Events:
+        AuthLogin:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /auth/login
+            Method: GET
+        AuthCallback:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /auth/callback
+            Method: GET
+        AuthMe:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /auth/me
+            Method: GET
+        AuthLogout:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /auth/logout
+            Method: POST
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TokensTable
+        - SSMParameterReadPolicy:
+            ParameterName: flipr/invite-code
+
   # eBay sign-in. Both answer 404 until EbayOAuthEnabled is "true".
   EbayConnectFunction:
     Type: AWS::Serverless::Function
@@ -534,6 +661,22 @@ Resources:
           QueryStringsConfig:
             QueryStringBehavior: none
 
+  # The API routes have no /api in them, so drop that prefix before the request reaches API Gateway
+  StripApiPrefixFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub flipr-strip-api-prefix-${Environment}
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Turns /api/jobs into /jobs for API Gateway
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          request.uri = request.uri.replace(/^\/api/, '') || '/';
+          return request;
+        }
+
   DemoDistribution:
     Type: AWS::CloudFront::Distribution
     Properties:
@@ -548,6 +691,13 @@ Resources:
             OriginAccessControlId: !GetAtt DemoOriginAccessControl.Id
             S3OriginConfig:
               OriginAccessIdentity: ""
+          # The API, served from the same address as the page (https://<site>/api/...)
+          - Id: FlipApi
+            DomainName: !Sub ${FlipApiGateway}.execute-api.${AWS::Region}.amazonaws.com
+            OriginPath: !Sub /${Stage}
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
         DefaultCacheBehavior:
           TargetOriginId: DemoS3Bucket
           ViewerProtocolPolicy: redirect-to-https
@@ -555,6 +705,19 @@ Resources:
           CachedMethods: [GET, HEAD]
           Compress: true
           CachePolicyId: !Ref DemoCachePolicy
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: FlipApi
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            # Managed policies: CachingDisabled, and AllViewerExceptHostHeader (forwards cookies, query strings and headers)
+            CachePolicyId: 4135ea2d-6df8-4a3e-a9bb-6ae2b4ba7b38
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt StripApiPrefixFunction.FunctionARN
         ViewerCertificate:
           CloudFrontDefaultCertificate: true
 
@@ -596,8 +759,14 @@ Resources:
 
 Outputs:
   EbayCallbackUrl:
-    Description: Give this to eBay as the "Auth accepted URL" of your RuName
-    Value: !Sub https://${FlipApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Stage}/ebay/callback
+    Description: Give this to eBay as the "Auth accepted URL" of your RuName (needs AppBaseUrl set)
+    Value: !Sub ${AppBaseUrl}/api/ebay/callback
+  CognitoCallbackUrl:
+    Description: Where Cognito sends the browser after sign-in (already registered on the app client)
+    Value: !Sub ${AppBaseUrl}/api/auth/callback
+  GoogleRedirectUri:
+    Description: Add this as an authorized redirect URI in your Google OAuth app
+    Value: !Sub https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse
   ApiUrl:
     Description: API Gateway endpoint URL
     Value: !Sub https://${FlipApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Stage}

@@ -13,7 +13,7 @@ from botocore.exceptions import ClientError
 from structlog.contextvars import bind_contextvars
 
 from app.core.observability import configure_logging, start_request
-from app.services import session_token
+from app.services import auth
 
 configure_logging()
 logger = structlog.get_logger(__name__)
@@ -28,7 +28,7 @@ logger = structlog.get_logger(__name__)
 #   date=JOBS#{UTC date}#{client_id}  per-client cap, count < PER_CLIENT_DAILY_LIMIT
 #   Fields: count (atomic ADD), ttl (row expires on its own after a few days)
 #
-# Auth: Authorization: Bearer <token> from POST /session (see services/session_token.py).
+# Auth: Flipr login cookie, or Authorization: Bearer <token> from POST /session for the demo (see services/auth.py).
 # The invite code itself is never sent to this endpoint.
 
 dynamodb = boto3.resource("dynamodb")
@@ -52,11 +52,12 @@ TXN_CONFLICT_BASE_DELAY = 0.05  # seconds; doubles each retry, with random jitte
 def handler(event, context):
     start_request(context)
     try:
-        if not _session_ok(event):
+        identity = auth.identify(event)
+        if identity is None:
             logger.warning("create_job_bad_session")
-            return _response(401, {"error": "Session missing or expired. Enter your invite code again."})
+            return _response(401, {"error": "Session missing or expired. Sign in again."})
 
-        client_id = _client_id(event)
+        client_id = _client_id(event, identity)
         limit_hit = _check_and_increment_daily_limit(client_id)
         if limit_hit == "client":
             logger.warning("create_job_client_limit_reached", limit=PER_CLIENT_DAILY_LIMIT, client_id=client_id)
@@ -118,22 +119,17 @@ def handler(event, context):
         return _response(500, {"error": "Internal server error"})
 
 
-def _session_ok(event: dict) -> bool:
-    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
-    scheme, _, token = headers.get("authorization", "").partition(" ")
-    return scheme.lower() == "bearer" and session_token.token_is_valid(token.strip())
-
-
-def _client_id(event: dict) -> str:
+def _client_id(event: dict, identity: auth.Identity) -> str:
     """
-    Who is making this request? This is the one place to change when real user
-    login arrives: return the user id from the authorizer instead of the IP.
+    Whose daily quota is this? A signed-in Flipr user gets their own quota, keyed by
+    their user id (hashed, so raw ids are not stored in DynamoDB or logs).
 
-    Today it is the caller's IP address as API Gateway saw it (clients cannot
-    forge it, unlike the X-Forwarded-For header). It is hashed so raw IPs are
-    not stored in DynamoDB or logs. Weakness: people behind one shared network
-    (office, school, phone carrier) share a quota.
+    Demo sessions (invite code) have no user, so they use the caller's IP address as
+    API Gateway saw it (clients cannot forge it, unlike the X-Forwarded-For header),
+    hashed too. Weakness of that fallback: people behind one shared network share a quota.
     """
+    if identity.kind == "cognito":
+        return hashlib.sha256(f"user:{identity.user_id}".encode()).hexdigest()[:16]
     ctx = event.get("requestContext") or {}
     ip = (ctx.get("identity") or {}).get("sourceIp") or "unknown"
     return hashlib.sha256(ip.encode()).hexdigest()[:16]

@@ -12,6 +12,10 @@ in prompts.py). Nothing else needs to know about the new category.
 
 from dataclasses import dataclass
 
+import structlog
+
+logger = structlog.get_logger(__name__)
+
 # Keys the vision model may return. "other" is the safe fallback.
 CATEGORY_KEYS = (
     "tops",
@@ -40,6 +44,10 @@ class CategoryConfig:
     # (keyword in item_type, eBay category, Poshmark category), checked in order.
     # The first row is also the default for the whole category.
     category_rows: tuple[tuple[str, str, str], ...]
+    # Names of the top-level nodes in each marketplace's category tree that this
+    # category lives under, most preferred first. Used to pick the right leaf
+    # when the stored tree is available.
+    tree_roots: tuple[str, ...] = ()
 
     def measurement_note(self) -> str:
         """Sentence added to a description when the size is unknown."""
@@ -71,6 +79,7 @@ CATEGORIES: dict[str, CategoryConfig] = {
             ("sweater", "Men's Sweaters", "Men's Sweaters"),
             ("cardigan", "Men's Sweaters", "Men's Sweaters"),
         ),
+        tree_roots=("Men's Clothing", "Women's Clothing"),
     ),
     "bottoms": CategoryConfig(
         key="bottoms",
@@ -89,6 +98,7 @@ CATEGORIES: dict[str, CategoryConfig] = {
             ("chino", "Men's Pants", "Men's Pants"),
             ("cargo", "Men's Pants", "Men's Pants"),
         ),
+        tree_roots=("Men's Clothing", "Women's Clothing"),
     ),
     "outerwear": CategoryConfig(
         key="outerwear",
@@ -105,6 +115,7 @@ CATEGORIES: dict[str, CategoryConfig] = {
             ("parka", "Men's Coats, Jackets & Vests", "Men's Jackets & Coats"),
             ("windbreaker", "Men's Coats, Jackets & Vests", "Men's Jackets & Coats"),
         ),
+        tree_roots=("Men's Clothing", "Women's Clothing"),
     ),
     "dresses": CategoryConfig(
         key="dresses",
@@ -117,6 +128,7 @@ CATEGORIES: dict[str, CategoryConfig] = {
             ("jumpsuit", "Women's Jumpsuits & Rompers", "Women's Jumpsuits & Rompers"),
             ("dress", "Women's Dresses", "Women's Dresses"),
         ),
+        tree_roots=("Women's Clothing",),
     ),
     "footwear": CategoryConfig(
         key="footwear",
@@ -132,6 +144,7 @@ CATEGORIES: dict[str, CategoryConfig] = {
             ("sandal", "Men's Sandals", "Men's Sandals"),
             ("shoe", "Men's Casual Shoes", "Men's Shoes"),
         ),
+        tree_roots=("Men's Shoes", "Women's Shoes"),
     ),
     "headwear": CategoryConfig(
         key="headwear",
@@ -145,6 +158,7 @@ CATEGORIES: dict[str, CategoryConfig] = {
             ("cap", "Men's Hats", "Men's Hats"),
             ("hat", "Men's Hats", "Men's Hats"),
         ),
+        tree_roots=("Men's Accessories", "Women's Accessories"),
     ),
     "accessories": CategoryConfig(
         key="accessories",
@@ -159,6 +173,7 @@ CATEGORIES: dict[str, CategoryConfig] = {
             ("bag", "Handbags & Purses", "Bags"),
             ("glove", "Men's Gloves & Mittens", "Men's Gloves"),
         ),
+        tree_roots=("Men's Accessories", "Women's Accessories"),
     ),
     "other": CategoryConfig(
         key="other",
@@ -184,6 +199,9 @@ def marketplace_category(item_type: str, category_key: str | None, platform: str
     only when the vision step labelled it outerwear). If no keyword matches, the
     first row of the category is the default.
     """
+    leaf = resolve_leaf(platform, item_type, category_key)
+    if leaf is not None:
+        return leaf.name
     cfg = get_category(category_key)
     if not cfg.category_rows:
         return None
@@ -204,3 +222,83 @@ def infer_category(item_type: str) -> str:
         if any(row[0] in item_type for row in CATEGORIES[key].category_rows):
             return key
     return "other"
+
+
+# ---------------------------------------------------------------------------
+# Marketplace category trees
+#
+# The real category hierarchy for each marketplace lives in
+# app.services.category_tree (stored data, no network calls). Everything below
+# works when that module is missing or its data is empty: lookups then return
+# nothing and the keyword rows above are used instead.
+# ---------------------------------------------------------------------------
+
+
+def _tree():
+    """The category_tree module, or None if it is not available."""
+    try:
+        from app.services import category_tree
+    except ImportError:
+        return None
+    return category_tree
+
+
+def _safe(call, default):
+    """Run a tree lookup; a lookup failure must never fail a listing."""
+    try:
+        return call()
+    except Exception as exc:  # noqa: BLE001 - stored-data lookup, fall back quietly
+        logger.warning("category_tree_lookup_failed", error=str(exc))
+        return default
+
+
+def resolve_leaf(marketplace: str, item_type: str, category_key: str | None):
+    """Best leaf node in the marketplace tree for this item, or None.
+
+    Searches leaves by the item type and keeps the first result under one of the
+    category's preferred roots, in preference order.
+    """
+    tree = _tree()
+    cfg = get_category(category_key)
+    if tree is None or not cfg.tree_roots or not item_type:
+        return None
+    nodes = _safe(lambda: tree.search(marketplace, item_type, leaves_only=True, limit=20), [])
+    for root in cfg.tree_roots:
+        for node in nodes:
+            if node.path and node.path[0] == root:
+                return node
+    return None
+
+
+def find_leaf(marketplace: str, category_name: str):
+    """The leaf node whose name is exactly category_name, or None if unknown."""
+    tree = _tree()
+    if tree is None or not category_name:
+        return None
+    nodes = _safe(lambda: tree.search(marketplace, category_name, leaves_only=True, limit=20), [])
+    return next((n for n in nodes if n.name.lower() == category_name.lower()), None)
+
+
+def leaf_status(marketplace: str, category_name: str) -> bool | None:
+    """True if category_name is a leaf in the marketplace tree, False if the tree
+    has data but no such leaf, None if there is no tree data to judge by."""
+    tree = _tree()
+    if tree is None or not category_name:
+        return None
+    if find_leaf(marketplace, category_name) is not None:
+        return True
+    any_nodes = _safe(lambda: tree.search(marketplace, category_name, limit=1), [])
+    return False if any_nodes else None
+
+
+def required_specifics(marketplace: str, category_name: str, category_key: str | None) -> tuple[str, ...]:
+    """Required item-specific names. From the marketplace's own aspects for the
+    chosen leaf when known, otherwise this category's built-in list."""
+    tree = _tree()
+    node = find_leaf(marketplace, category_name)
+    if tree is not None and node is not None:
+        aspects = _safe(lambda: tree.aspects(marketplace, node.id), [])
+        names = tuple(a.name for a in aspects if a.required)
+        if names:
+            return names
+    return get_category(category_key).required_specifics

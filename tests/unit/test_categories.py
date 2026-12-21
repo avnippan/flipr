@@ -101,3 +101,64 @@ def test_required_specifics_scored_per_category():
     bad = _draft(item_specifics={"Brand": "Levi's"})
     assert score_listing(good, item, "ebay")["required_specifics"] == 1.0
     assert score_listing(bad, item, "ebay")["required_specifics"] < 0.5
+
+
+# --- marketplace category tree (stubbed; the real data store is separate) ---
+
+from types import SimpleNamespace  # noqa: E402
+
+from app.services import categories  # noqa: E402
+
+
+def _node(id_, path, leaf=True):
+    return SimpleNamespace(id=id_, name=path[-1], path=path, is_leaf=leaf, parent_id=None, level=len(path))
+
+
+class _FakeTree:
+    NODES = [
+        _node("1", ["Men's Clothing", "Jeans"]),
+        _node("2", ["Women's Clothing", "Jeans"]),
+        _node("3", ["Men's Clothing", "Coats, Jackets & Vests"]),
+    ]
+
+    def search(self, marketplace, text, under_id=None, leaves_only=False, limit=10):
+        hits = [n for n in self.NODES if text.lower().split()[-1] in n.name.lower()]
+        return hits[:limit]
+
+    def aspects(self, marketplace, node_id):
+        return [SimpleNamespace(name="Brand", required=True), SimpleNamespace(name="Waist Size", required=True),
+                SimpleNamespace(name="Fabric", required=False)]
+
+
+def test_tree_leaf_is_preferred_over_keyword_rows(monkeypatch):
+    monkeypatch.setattr(categories, "_tree", lambda: _FakeTree())
+    assert marketplace_category("blue jeans", "bottoms", "ebay") == "Jeans"
+    leaf = categories.resolve_leaf("ebay", "blue jeans", "bottoms")
+    assert leaf.path[0] == "Men's Clothing"  # preferred root wins the tie
+
+
+def test_required_specifics_come_from_tree_aspects(monkeypatch):
+    monkeypatch.setattr(categories, "_tree", lambda: _FakeTree())
+    assert categories.required_specifics("ebay", "Jeans", "bottoms") == ("Brand", "Waist Size")
+
+
+def test_leaf_status_distinguishes_leaf_unknown_and_missing_tree(monkeypatch):
+    monkeypatch.setattr(categories, "_tree", lambda: _FakeTree())
+    assert categories.leaf_status("ebay", "Jeans") is True
+    assert categories.leaf_status("ebay", "Jeans Unicorn") is None
+    monkeypatch.setattr(categories, "_tree", lambda: None)
+    assert categories.leaf_status("ebay", "Jeans") is None
+
+
+def test_without_tree_keyword_rows_still_work(monkeypatch):
+    monkeypatch.setattr(categories, "_tree", lambda: None)
+    assert marketplace_category("blue jeans", "bottoms", "ebay") == "Men's Jeans"
+    assert categories.required_specifics("ebay", "Men's Jeans", "bottoms") == CATEGORIES["bottoms"].required_specifics
+
+
+def test_tree_lookup_error_falls_back(monkeypatch):
+    class Broken:
+        def search(self, *a, **k):
+            raise RuntimeError("s3 down")
+    monkeypatch.setattr(categories, "_tree", lambda: Broken())
+    assert marketplace_category("blue jeans", "bottoms", "ebay") == "Men's Jeans"

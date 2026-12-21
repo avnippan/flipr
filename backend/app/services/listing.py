@@ -7,7 +7,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 
 from app.config import settings
 from app.models.item import ItemMetadata, CompResult, ListingDraft
-from app.services.categories import get_category, marketplace_category
+from app.services.categories import get_category, leaf_status, marketplace_category, required_specifics
 from app.services.errors import PhotoRefused
 
 logger = structlog.get_logger(__name__)
@@ -257,13 +257,18 @@ def score_listing(
 
     # Required item specifics for this category (eBay)
     if platform == "ebay":
-        required = get_category(item.category).required_specifics
+        required = required_specifics("ebay", draft.category_hint, item.category)
         present = {k.lower() for k, v in draft.item_specifics.items() if str(v).strip()}
         if item.size is None:
             required = tuple(r for r in required if "size" not in r.lower() and r != "Inseam")
         scores["required_specifics"] = (
             sum(1 for r in required if r.lower() in present) / len(required) if required else 1.0
         )
+
+    # Category is a real leaf in the marketplace tree (only scored when tree data exists)
+    leaf = leaf_status(platform, draft.category_hint)
+    if leaf is not None:
+        scores["category_is_leaf"] = 1.0 if leaf else 0.0
 
     # Category not a hashtag
     scores["category_valid"] = 0.0 if "#" in draft.category_hint else 1.0

@@ -139,17 +139,29 @@ const COLORS = {
   graphite: '#8A8378',
 };
 
-/* ─── Scan history (localStorage, single-browser, no auth) ─── */
+/* ─── Scan history (localStorage, kept per signed-in user) ───
+   The key includes the user id, so one person's history is never shown to another person
+   (or to a signed-out visitor) using the same browser. Demo sessions use the user "default".
+   History from before this change (one shared key) is moved to the demo user only. */
+let currentUserId = 'default'; // set by SignInGate from /auth/me
+
+function historyKey() { return `flipr_history:${currentUserId}`; }
+
 function getJobHistory() {
-  const raw = localStorage.getItem('flipr_history');
-  if (raw === null) return [];
-  return JSON.parse(raw);
+  try {
+    const legacy = localStorage.getItem('flipr_history');
+    if (legacy !== null && currentUserId === 'default' && localStorage.getItem(historyKey()) === null) {
+      localStorage.setItem(historyKey(), legacy); // one-time move for the demo user
+    }
+    const raw = localStorage.getItem(historyKey());
+    return raw === null ? [] : JSON.parse(raw);
+  } catch (e) { return []; }
 }
 
 function saveJobToHistory(entry) {
   const history = getJobHistory();
   history.push(entry);
-  localStorage.setItem('flipr_history', JSON.stringify(history));
+  try { localStorage.setItem(historyKey(), JSON.stringify(history)); } catch (e) { /* storage full or unavailable */ }
 }
 
 function formatRelativeTime(timestamp) {
@@ -503,7 +515,8 @@ function ProcessingScreen({ files, onDone, onRetry }) {
       while (!cancelled) {
         await new Promise(r => setTimeout(r, 2000));
         if (cancelled) return null;
-        const statusRes = await fetch(`${API_BASE}/jobs/${job_id}`);
+        const token = getSessionToken();
+        const statusRes = await fetch(`${API_BASE}/jobs/${job_id}`, token ? { headers: { 'Authorization': `Bearer ${token}` } } : undefined);
         if (!statusRes.ok) throw new Error(`jobs ${statusRes.status}`);
         const data = await statusRes.json();
         if (data.status === 'complete') return { job_id, ...data };
@@ -1302,7 +1315,7 @@ function HistoryScreen({ onSelect, onStartBatch, onBack }) {
    Not signed in: show the sign-in screen, with the demo invite code as a small second way in. */
 function SignInGate({ children }) {
   const [state, setState] = useState(COOKIE_MODE ? 'checking' : 'ready'); // 'checking' | 'out' | 'connect' | 'ready'
-  const [toConnect, setToConnect] = useState([]); // marketplaces the user could connect but hasn't
+  const [marketplaceList, setMarketplaceList] = useState([]); // everything GET /marketplaces returns
   const [connectError, setConnectError] = useState('');
 
   useEffect(() => {
@@ -1312,14 +1325,14 @@ function SignInGate({ children }) {
         const me = await fetch(`${API_BASE}/auth/me`, { credentials: 'same-origin' });
         cookieSignedIn = me.ok;
         if (!me.ok) return setState('out');
+        currentUserId = (await me.json()).user_id || 'default';
         // Signed in. If a marketplace can be connected and isn't, offer that once per browser session (skippable).
         const list = await fetch(`${API_BASE}/marketplaces`, { credentials: 'same-origin' });
-        const pending = list.ok
-          ? (await list.json()).marketplaces.filter(m => m.kind === 'oauth' && m.enabled && !m.connected)
-          : [];
+        const all = list.ok ? (await list.json()).marketplaces : [];
+        const pending = all.filter(m => m.kind === 'oauth' && m.enabled && !m.connected);
         let skipped = false;
         try { skipped = sessionStorage.getItem('flipr_skip_connect') === '1'; } catch (e) { /* storage unavailable */ }
-        setToConnect(pending);
+        setMarketplaceList(all);
         setState(pending.length && !skipped ? 'connect' : 'ready');
       } catch (e) { setState('out'); }
     })();
@@ -1359,7 +1372,13 @@ function SignInGate({ children }) {
         </p>
         {params.get('ebay') === 'error' && <p style={{ color: COLORS.tagRed, fontSize: 14 }}>The connection did not finish. Please try again.</p>}
         {connectError && <p style={{ color: COLORS.tagRed, fontSize: 14 }}>{connectError}</p>}
-        {toConnect.map(m => <button key={m.id} onClick={() => connect(m.id)} style={btn}>Connect {m.name}</button>)}
+        {marketplaceList.filter(m => m.enabled).map(m => (
+          m.kind === 'oauth' && !m.connected
+            ? <button key={m.id} onClick={() => connect(m.id)} style={btn}>Connect {m.name}</button>
+            : <div key={m.id} style={{ padding: '12px 4px', marginBottom: 8, fontSize: 15, color: COLORS.ink, borderBottom: `1px solid ${COLORS.ink}1a` }}>
+                {m.name}: {m.kind === 'oauth' ? 'Connected' : 'Ready (copy and paste)'}
+              </div>
+        ))}
         <button onClick={skipConnect} style={{ background: 'none', border: 'none', color: COLORS.graphite, fontSize: 13, textDecoration: 'underline', cursor: 'pointer', marginTop: 12 }}>
           Skip for now
         </button>

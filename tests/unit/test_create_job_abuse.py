@@ -145,6 +145,14 @@ def test_valid_request_returns_202_and_presigned_post(aws):
     aws.sqs.send_message.assert_called_once()
 
 
+def test_job_records_its_owner(aws, monkeypatch):
+    assert create_job.handler(_event(), None)["statusCode"] == 202
+    assert aws.table.put_item.call_args.kwargs["Item"]["user_id"] == "default"  # demo session
+    monkeypatch.setattr(create_job.auth, "identify", lambda event: auth.Identity("user-9", "cognito"))
+    create_job.handler(_event(), None)
+    assert aws.table.put_item.call_args.kwargs["Item"]["user_id"] == "user-9"
+
+
 def test_upload_is_capped_at_bedrock_image_limit(aws):
     create_job.handler(_event(), None)
     conditions = aws.s3.generate_presigned_post.call_args.kwargs["Conditions"]

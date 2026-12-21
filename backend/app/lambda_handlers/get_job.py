@@ -6,6 +6,7 @@ import boto3
 import structlog
 
 from app.core.observability import configure_logging, start_request
+from app.services import auth
 
 configure_logging()
 logger = structlog.get_logger(__name__)
@@ -38,6 +39,16 @@ def handler(event, context):
         if not item:
             log.warning("get_job_not_found")
             return _response(404, {"error": f"Job {job_id} not found"})
+
+        # A job owned by a signed-in user is visible only to that user. Answer 404, not 403,
+        # so nobody can tell whether someone else's job id exists. Demo jobs ("default") and
+        # older jobs with no owner stay readable by their (unguessable) id, as before.
+        owner = item.get("user_id")
+        if owner and owner != auth.DEMO_USER_ID:
+            who = auth.identify(event)
+            if who is None or who.user_id != owner:
+                log.warning("get_job_not_owner")
+                return _response(404, {"error": f"Job {job_id} not found"})
 
         log.info("get_job_complete", status=item["status"])
 

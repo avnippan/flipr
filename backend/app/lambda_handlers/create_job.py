@@ -83,6 +83,7 @@ def handler(event, context):
             "created_at": now,
             "updated_at": now,
             "marketplace": marketplace,
+            "user_id": identity.user_id,  # who owns this job: get_job only shows it to them
             "ttl": now + 604800,
         })
 

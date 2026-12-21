@@ -526,6 +526,8 @@ Resources:
       Policies:
         - DynamoDBReadPolicy:
             TableName: !Ref JobsTable
+        - SSMParameterReadPolicy:
+            ParameterName: flipr/invite-code
 
   PostToEbayFunction:
     Type: AWS::Serverless::Function

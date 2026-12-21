@@ -95,7 +95,7 @@ def load_tokens(user_id: str, marketplace: str = "ebay") -> dict | None:
 # ── OAuth "state": proves the callback belongs to a sign-in we started ─────────
 
 
-def create_state(user_id: str, now: float | None = None) -> str:
+def create_state(user_id: str, marketplace: str = "ebay", now: float | None = None) -> str:
     now = int(now if now is not None else time.time())
     state = secrets.token_urlsafe(32)
     _table().put_item(
@@ -103,14 +103,15 @@ def create_state(user_id: str, now: float | None = None) -> str:
             "PK": f"OAUTHSTATE#{state}",
             "SK": "META",
             "user_id": user_id,
+            "marketplace": marketplace,
             "ttl": now + STATE_TTL_SECONDS,
         }
     )
     return state
 
 
-def consume_state(state: str, now: float | None = None) -> str | None:
-    """Use up a state value. Returns the user id, or None if unknown, used or expired.
+def consume_state(state: str, now: float | None = None) -> dict | None:
+    """Use up a state value. Returns {"user_id", "marketplace"}, or None if unknown, used or expired.
 
     The delete is conditional, so two requests with the same state cannot both win.
     """
@@ -129,4 +130,13 @@ def consume_state(state: str, now: float | None = None) -> str | None:
     # DynamoDB removes expired rows lazily (can take hours), so check the time ourselves.
     if int(old.get("ttl", 0)) < now:
         return None
-    return str(old["user_id"])
+    return {"user_id": str(old["user_id"]), "marketplace": str(old.get("marketplace", "ebay"))}
+
+
+def has_tokens(user_id: str, marketplace: str = "ebay") -> bool:
+    """Is this marketplace connected? Reads the row only; nothing is decrypted."""
+    return "Item" in _table().get_item(Key=_key(user_id, marketplace), ProjectionExpression="PK")
+
+
+def delete_tokens(user_id: str, marketplace: str = "ebay") -> None:
+    _table().delete_item(Key=_key(user_id, marketplace))

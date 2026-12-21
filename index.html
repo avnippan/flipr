@@ -1290,19 +1290,71 @@ function HistoryScreen({ onSelect, onStartBatch, onBack }) {
    Over HTTPS we ask the API who we are (GET /auth/me). Signed in: show the app.
    Not signed in: show the sign-in screen, with the demo invite code as a small second way in. */
 function SignInGate({ children }) {
-  const [state, setState] = useState(COOKIE_MODE ? 'checking' : 'ready'); // 'checking' | 'out' | 'ready'
+  const [state, setState] = useState(COOKIE_MODE ? 'checking' : 'ready'); // 'checking' | 'out' | 'connect' | 'ready'
+  const [toConnect, setToConnect] = useState([]); // marketplaces the user could connect but hasn't
+  const [connectError, setConnectError] = useState('');
 
   useEffect(() => {
     if (!COOKIE_MODE) return;
-    fetch(`${API_BASE}/auth/me`, { credentials: 'same-origin' })
-      .then(res => { cookieSignedIn = res.ok; setState(res.ok ? 'ready' : 'out'); })
-      .catch(() => setState('out'));
+    (async () => {
+      try {
+        const me = await fetch(`${API_BASE}/auth/me`, { credentials: 'same-origin' });
+        cookieSignedIn = me.ok;
+        if (!me.ok) return setState('out');
+        // Signed in. If a marketplace can be connected and isn't, offer that once per browser session (skippable).
+        const list = await fetch(`${API_BASE}/marketplaces`, { credentials: 'same-origin' });
+        const pending = list.ok
+          ? (await list.json()).marketplaces.filter(m => m.kind === 'oauth' && m.enabled && !m.connected)
+          : [];
+        let skipped = false;
+        try { skipped = sessionStorage.getItem('flipr_skip_connect') === '1'; } catch (e) { /* storage unavailable */ }
+        setToConnect(pending);
+        setState(pending.length && !skipped ? 'connect' : 'ready');
+      } catch (e) { setState('out'); }
+    })();
   }, []);
+
+  async function connect(id) {
+    setConnectError('');
+    try {
+      const res = await fetch(`${API_BASE}/marketplaces/${id}/connect`, { method: 'POST', credentials: 'same-origin' });
+      if (!res.ok) throw new Error(await readApiError(res));
+      window.location.href = (await res.json()).url; // full-page redirect to the marketplace's own sign-in
+    } catch (e) { setConnectError(e.message); }
+  }
+
+  function skipConnect() {
+    try { sessionStorage.setItem('flipr_skip_connect', '1'); } catch (e) { /* ask again next visit */ }
+    setState('ready');
+  }
 
   if (state === 'ready') return children;
   if (state === 'checking') return <div style={{ padding: 40, textAlign: 'center', color: COLORS.graphite }}>Loading…</div>;
 
-  const authError = new URLSearchParams(location.search).get('auth') === 'error';
+  const params = new URLSearchParams(location.search);
+  const authError = params.get('auth') === 'error';
+  if (state === 'connect') {
+    const btn = { display: 'block', width: '100%', padding: '14px 16px', marginBottom: 12, borderRadius: 10,
+      border: `1px solid ${COLORS.ink}`, background: COLORS.ink, color: COLORS.manila, fontSize: 16, fontWeight: 600,
+      textAlign: 'center', boxSizing: 'border-box', cursor: 'pointer' };
+    return (
+      <div style={{ padding: '72px 24px 24px', maxWidth: 420, margin: '0 auto' }}>
+        <div style={{ fontFamily: "'Archivo Condensed', sans-serif", fontWeight: 700, fontSize: 28, textTransform: 'uppercase', color: COLORS.ink }}>
+          Flipr<span style={{ color: COLORS.tagRed }}>.</span>
+        </div>
+        <p style={{ color: COLORS.graphite, fontSize: 16, margin: '12px 0 8px' }}>Where do you sell?</p>
+        <p style={{ color: COLORS.graphite, fontSize: 14, margin: '0 0 24px' }}>
+          Connect your own account. Flipr only posts to accounts you connect, and you can use Flipr without connecting.
+        </p>
+        {params.get('ebay') === 'error' && <p style={{ color: COLORS.tagRed, fontSize: 14 }}>The connection did not finish. Please try again.</p>}
+        {connectError && <p style={{ color: COLORS.tagRed, fontSize: 14 }}>{connectError}</p>}
+        {toConnect.map(m => <button key={m.id} onClick={() => connect(m.id)} style={btn}>Connect {m.name}</button>)}
+        <button onClick={skipConnect} style={{ background: 'none', border: 'none', color: COLORS.graphite, fontSize: 13, textDecoration: 'underline', cursor: 'pointer', marginTop: 12 }}>
+          Skip for now
+        </button>
+      </div>
+    );
+  }
   const button = { display: 'block', width: '100%', padding: '14px 16px', marginBottom: 12, borderRadius: 10,
     border: `1px solid ${COLORS.ink}`, background: COLORS.ink, color: COLORS.manila, fontSize: 16, fontWeight: 600,
     textAlign: 'center', textDecoration: 'none', boxSizing: 'border-box', cursor: 'pointer' };

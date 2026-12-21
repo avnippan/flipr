@@ -1,7 +1,5 @@
 import json
 import os
-import time
-from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -12,8 +10,7 @@ os.environ.setdefault("EBAY_TOKEN_KMS_KEY_ID", "key-test")
 
 from botocore.exceptions import ClientError  # noqa: E402
 
-from app.lambda_handlers import ebay_callback, ebay_connect  # noqa: E402
-from app.services import ebay_oauth, ebay_token_store, session_token  # noqa: E402
+from app.services import ebay_oauth, ebay_token_store  # noqa: E402
 
 
 class FakeTable:
@@ -66,23 +63,6 @@ def table(monkeypatch):
     return t
 
 
-@pytest.fixture
-def invite(monkeypatch):
-    monkeypatch.setattr(session_token, "_invite_code", "let-me-in")
-    monkeypatch.setattr(session_token, "_fetched_at", time.time())
-
-
-@pytest.fixture
-def enabled(monkeypatch):
-    monkeypatch.setenv("EBAY_OAUTH_ENABLED", "true")
-
-
-def _connect_event(token="valid"):
-    if token == "valid":
-        token = session_token.issue_token()
-    return {"headers": {} if token is None else {"Authorization": f"Bearer {token}"}}
-
-
 def test_flag_defaults_to_off(monkeypatch):
     monkeypatch.delenv("EBAY_OAUTH_ENABLED", raising=False)
     assert ebay_oauth.is_enabled() is False
@@ -92,41 +72,26 @@ def test_flag_defaults_to_off(monkeypatch):
     assert ebay_oauth.is_enabled() is True
 
 
-def test_both_endpoints_answer_404_when_flag_off(monkeypatch, table, invite):
-    monkeypatch.setenv("EBAY_OAUTH_ENABLED", "false")
-    assert ebay_connect.handler(_connect_event(), None)["statusCode"] == 404
-    assert ebay_callback.handler({"queryStringParameters": {"code": "c", "state": "s"}}, None)["statusCode"] == 404
-    assert table.items == {}
-
-
-def test_connect_requires_a_valid_session_token(enabled, table, invite):
-    assert ebay_connect.handler(_connect_event(None), None)["statusCode"] == 401
-    assert ebay_connect.handler(_connect_event("1.bad"), None)["statusCode"] == 401
-    assert table.items == {}  # no state written for rejected callers
-
-
-def test_connect_returns_ebay_consent_url_and_saves_state(enabled, table, invite):
-    resp = ebay_connect.handler(_connect_event(), None)
-    assert resp["statusCode"] == 200
-    url = urlparse(json.loads(resp["body"])["url"])
-    q = parse_qs(url.query)
+def test_consent_url_has_ebay_login_params():
+    q = parse_qs(urlparse(ebay_oauth.build_consent_url("STATE1")).query)
+    url = urlparse(ebay_oauth.build_consent_url("STATE1"))
     assert url.netloc == "auth.ebay.com"
     assert q["client_id"] == ["app-id-test"]
     assert q["redirect_uri"] == ["ru-name-test"]
     assert q["response_type"] == ["code"]
+    assert q["state"] == ["STATE1"]
     assert "sell.inventory" in q["scope"][0]
-    assert ("OAUTHSTATE#" + q["state"][0], "META") in table.items
 
 
 def test_state_works_once_then_is_gone(table):
-    state = ebay_token_store.create_state("default")
-    assert ebay_token_store.consume_state(state) == "default"
+    state = ebay_token_store.create_state("default", "ebay")
+    assert ebay_token_store.consume_state(state) == {"user_id": "default", "marketplace": "ebay"}
     assert ebay_token_store.consume_state(state) is None
     assert ebay_token_store.consume_state("never-issued") is None
 
 
 def test_expired_state_is_refused(table):
-    state = ebay_token_store.create_state("default", now=1000)
+    state = ebay_token_store.create_state("default", "ebay", now=1000)
     assert ebay_token_store.consume_state(state, now=1000 + ebay_token_store.STATE_TTL_SECONDS + 1) is None
 
 
@@ -155,36 +120,12 @@ def test_load_tokens_returns_none_when_never_connected(table):
     assert ebay_token_store.load_tokens("default") is None
 
 
-def test_callback_stores_tokens_and_redirects(enabled, table, monkeypatch):
-    monkeypatch.setenv("EBAY_CONNECT_RETURN_URL", "https://demo.example/")
-    state = ebay_token_store.create_state("default")
-    seen = {}
-
-    def fake_exchange(code):
-        seen["code"] = code
-        return {"access_token": "A", "expires_in": 7200, "refresh_token": "R", "refresh_token_expires_in": 100}
-
-    monkeypatch.setattr(ebay_oauth, "exchange_code", fake_exchange)
-    resp = ebay_callback.handler({"queryStringParameters": {"code": "the-code", "state": state}}, None)
-    assert resp["statusCode"] == 302
-    assert resp["headers"]["Location"] == "https://demo.example/?ebay=connected"
-    assert seen["code"] == "the-code"
-    assert ebay_token_store.load_tokens("default")["refresh_token"] == "R"
-
-
-def test_callback_with_unknown_state_stores_nothing_and_never_calls_ebay(enabled, table, monkeypatch):
-    monkeypatch.setenv("EBAY_CONNECT_RETURN_URL", "https://demo.example/")
-    monkeypatch.setattr(ebay_oauth, "exchange_code", MagicMock(side_effect=AssertionError("must not be called")))
-    for params in ({"code": "c", "state": "forged"}, {"code": "c"}, {"state": "s"}, None):
-        resp = ebay_callback.handler({"queryStringParameters": params}, None)
-        assert resp["headers"]["Location"].endswith("?ebay=error")
-    assert ("USER#default", "TOKEN#ebay") not in table.items
-
-
-def test_callback_redirects_with_error_when_ebay_refuses_the_code(enabled, table, monkeypatch):
-    monkeypatch.setenv("EBAY_CONNECT_RETURN_URL", "https://demo.example/")
-    state = ebay_token_store.create_state("default")
-    monkeypatch.setattr(ebay_oauth, "exchange_code", MagicMock(side_effect=RuntimeError("boom")))
-    resp = ebay_callback.handler({"queryStringParameters": {"code": "c", "state": state}}, None)
-    assert resp["headers"]["Location"].endswith("?ebay=error")
-    assert ("USER#default", "TOKEN#ebay") not in table.items
+def test_has_tokens_and_delete_tokens(table):
+    table.get_item = lambda Key, **_: {"Item": {"PK": Key["PK"]}} if (Key["PK"], Key["SK"]) in table.items else {}
+    table.delete_item = lambda Key, **_: table.items.pop((Key["PK"], Key["SK"]), None)
+    assert ebay_token_store.has_tokens("u1") is False
+    ebay_token_store.save_tokens("u1", access_token="a", expires_in=1, refresh_token="r")
+    assert ebay_token_store.has_tokens("u1") is True
+    assert ebay_token_store.has_tokens("u1", "other") is False
+    ebay_token_store.delete_tokens("u1")
+    assert ebay_token_store.has_tokens("u1") is False

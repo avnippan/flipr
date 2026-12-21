@@ -253,6 +253,24 @@ maps to a fixed demo user.
 
 ---
 
+## Connecting marketplaces (eBay)
+
+Each signed-in user connects their own eBay account; Flipr posts only through the account a user connects.
+The eBay routes stay off (404) until you turn them on.
+
+1. In the eBay developer portal, create a **Production** keyset and store its App ID and Cert ID in SSM as
+   `/flipr/ebay-app-id` and `/flipr/ebay-cert-id` (type `String`). Never put the Cert ID in the repo.
+2. Under "User Tokens", create a **RuName**. Set its "Auth accepted URL" to the stack output `EbayCallbackUrl`
+   (this needs `AppBaseUrl` set, see above).
+3. Redeploy with `--parameter-overrides EbayOAuthEnabled=true EbayRuName=<your RuName>`.
+4. eBay also requires a Marketplace Account Deletion notification endpoint (or an exemption) before a
+   production keyset works.
+
+Poshmark has no official listing API, so Flipr shows copy-ready fields instead of connecting an account.
+`GET /api/marketplaces` lists each marketplace and whether the signed-in user has connected it.
+
+---
+
 ## Teardown
 
 ```bash

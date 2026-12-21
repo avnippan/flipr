@@ -39,10 +39,6 @@ Parameters:
     Type: String
     Default: ""
     Description: The RuName eBay gave you for the production keyset (a name, not a URL, and not a secret). Needed only when EbayOAuthEnabled is true.
-  EbayConnectReturnUrl:
-    Type: String
-    Default: ""
-    Description: Page to send the seller back to after eBay sign-in (the demo URL). Empty shows a plain "you can close this tab" message.
   AppBaseUrl:
     Type: String
     Default: ""
@@ -125,7 +121,6 @@ Globals:
         API_KEY: !Ref ApiKey
         EBAY_OAUTH_ENABLED: !Ref EbayOAuthEnabled
         EBAY_RU_NAME: !Ref EbayRuName
-        EBAY_CONNECT_RETURN_URL: !Ref EbayConnectReturnUrl
         EBAY_TOKEN_KMS_KEY_ID: !Ref EbayTokenKey
         COGNITO_USER_POOL_ID: !Ref UserPool
         COGNITO_CLIENT_ID: !Ref UserPoolClient
@@ -534,48 +529,47 @@ Resources:
         - SSMParameterReadPolicy:
             ParameterName: flipr/invite-code
 
-  # eBay sign-in. Both answer 404 until EbayOAuthEnabled is "true".
-  EbayConnectFunction:
+  # Marketplace connections (eBay today). The eBay routes answer 404 until EbayOAuthEnabled is "true".
+  MarketplacesFunction:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub flipr-ebay-connect-${Environment}
+      FunctionName: !Sub flipr-marketplaces-${Environment}
       CodeUri: backend/
-      Handler: app.lambda_handlers.ebay_connect.handler
-      Description: Start eBay sign-in (session token required); returns the eBay consent URL
-      Timeout: 10
-      Events:
-        EbayConnect:
-          Type: Api
-          Properties:
-            RestApiId: !Ref FlipApiGateway
-            Path: /ebay/connect
-            Method: POST
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref TokensTable
-        - SSMParameterReadPolicy:
-            ParameterName: flipr/invite-code
-
-  EbayCallbackFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub flipr-ebay-callback-${Environment}
-      CodeUri: backend/
-      Handler: app.lambda_handlers.ebay_callback.handler
-      Description: eBay redirects the seller's browser here after they approve access
+      Handler: app.lambda_handlers.marketplaces.handler
+      Description: List marketplaces, connect or disconnect a user's account (sign-in required), and the marketplace callback
       Timeout: 20
       Events:
-        EbayCallback:
+        List:
           Type: Api
           Properties:
             RestApiId: !Ref FlipApiGateway
-            Path: /ebay/callback
+            Path: /marketplaces
             Method: GET
+        Connect:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /marketplaces/{marketplace_id}/connect
+            Method: POST
+        Callback:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /marketplaces/{marketplace_id}/callback
+            Method: GET
+        Disconnect:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FlipApiGateway
+            Path: /marketplaces/{marketplace_id}/connection
+            Method: DELETE
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref TokensTable
         - KMSEncryptPolicy:
             KeyId: !Ref EbayTokenKey
+        - SSMParameterReadPolicy:
+            ParameterName: flipr/invite-code
 
   RefreshEbayTokenFunction:
     Type: AWS::Serverless::Function
@@ -760,7 +754,7 @@ Resources:
 Outputs:
   EbayCallbackUrl:
     Description: Give this to eBay as the "Auth accepted URL" of your RuName (needs AppBaseUrl set)
-    Value: !Sub ${AppBaseUrl}/api/ebay/callback
+    Value: !Sub ${AppBaseUrl}/api/marketplaces/ebay/callback
   CognitoCallbackUrl:
     Description: Where Cognito sends the browser after sign-in (already registered on the app client)
     Value: !Sub ${AppBaseUrl}/api/auth/callback

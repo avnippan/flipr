@@ -13,7 +13,7 @@ os.environ.setdefault("ANALYSIS_QUEUE_URL", "https://sqs.test/queue")
 os.environ.setdefault("RATE_LIMITS_TABLE_NAME", "limits-test")
 
 from app.lambda_handlers import create_job  # noqa: E402
-from app.services import session_token  # noqa: E402
+from app.services import auth, session_token  # noqa: E402
 
 INVITE_CODE = "let-me-in"
 
@@ -119,10 +119,21 @@ def test_one_transaction_bumps_global_and_per_client_counters(aws):
 
 
 def test_different_ips_get_different_counters(aws):
-    a = create_job._client_id({"requestContext": {"identity": {"sourceIp": "1.1.1.1"}}})
-    b = create_job._client_id({"requestContext": {"identity": {"sourceIp": "2.2.2.2"}}})
+    demo = auth.Identity(user_id="default", kind="demo")
+    a = create_job._client_id({"requestContext": {"identity": {"sourceIp": "1.1.1.1"}}}, demo)
+    b = create_job._client_id({"requestContext": {"identity": {"sourceIp": "2.2.2.2"}}}, demo)
     assert a != b
-    assert create_job._client_id({}) == create_job._client_id({})  # missing IP does not crash
+    assert create_job._client_id({}, demo) == create_job._client_id({}, demo)  # missing IP does not crash
+
+
+def test_signed_in_users_get_their_own_counter_whatever_their_ip(aws):
+    ev = {"requestContext": {"identity": {"sourceIp": "1.1.1.1"}}}
+    alice = auth.Identity(user_id="alice", kind="cognito")
+    bob = auth.Identity(user_id="bob", kind="cognito")
+    assert create_job._client_id(ev, alice) != create_job._client_id(ev, bob)
+    other_ip = {"requestContext": {"identity": {"sourceIp": "9.9.9.9"}}}
+    assert create_job._client_id(ev, alice) == create_job._client_id(other_ip, alice)
+    assert "alice" not in create_job._client_id(ev, alice)
 
 
 def test_valid_request_returns_202_and_presigned_post(aws):

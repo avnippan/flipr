@@ -72,7 +72,12 @@
 <script type="text/babel">
 const { useState, useEffect, useRef } = React;
 
-const API_BASE = "https://bvl98eh3bf.execute-api.us-east-1.amazonaws.com/dev";
+// Served over HTTPS (CloudFront), the API lives at the same address under /api, so the
+// sign-in cookie travels with every call. Anywhere else (plain-HTTP demo, local file) we
+// use the API Gateway address and the demo invite code.
+const COOKIE_MODE = location.protocol === 'https:';
+const API_BASE = COOKIE_MODE ? '/api' : "https://bvl98eh3bf.execute-api.us-east-1.amazonaws.com/dev";
+let cookieSignedIn = false; // set by SignInGate once /auth/me says we are signed in
 
 /* ─── Session token ───
    The invite code is typed once, sent once to POST /session, and never stored.
@@ -96,6 +101,7 @@ function setSessionToken(token, expiresInSeconds) {
 // Returns a valid token, asking for the invite code only if we have none. '' if cancelled.
 let sessionPromise = null;
 async function ensureSession() {
+  if (cookieSignedIn) return 'cookie'; // the browser sends the sign-in cookie by itself
   const existing = getSessionToken();
   if (existing) return existing;
   if (sessionPromise) return sessionPromise; // parallel jobs share one prompt
@@ -479,7 +485,9 @@ function ProcessingScreen({ files, onDone, onRetry }) {
       });
       if (createRes.status === 401) {
         setSessionToken(''); // expired or rejected: ask for the code again next time
-        throw new Error('Your session expired. Reload and enter the invite code again.');
+        throw new Error(cookieSignedIn
+          ? 'Your sign-in expired. Reload the page to sign in again.'
+          : 'Your session expired. Reload and enter the invite code again.');
       }
       if (!createRes.ok) throw new Error(await readApiError(createRes));
       const { job_id, upload_url, upload_fields } = await createRes.json();
@@ -1278,6 +1286,42 @@ function HistoryScreen({ onSelect, onStartBatch, onBack }) {
 /* ══════════════════════════════════════════
    ROOT APP
 ══════════════════════════════════════════ */
+/* ─── Sign-in gate ───
+   Over HTTPS we ask the API who we are (GET /auth/me). Signed in: show the app.
+   Not signed in: show the sign-in screen, with the demo invite code as a small second way in. */
+function SignInGate({ children }) {
+  const [state, setState] = useState(COOKIE_MODE ? 'checking' : 'ready'); // 'checking' | 'out' | 'ready'
+
+  useEffect(() => {
+    if (!COOKIE_MODE) return;
+    fetch(`${API_BASE}/auth/me`, { credentials: 'same-origin' })
+      .then(res => { cookieSignedIn = res.ok; setState(res.ok ? 'ready' : 'out'); })
+      .catch(() => setState('out'));
+  }, []);
+
+  if (state === 'ready') return children;
+  if (state === 'checking') return <div style={{ padding: 40, textAlign: 'center', color: COLORS.graphite }}>Loading…</div>;
+
+  const authError = new URLSearchParams(location.search).get('auth') === 'error';
+  const button = { display: 'block', width: '100%', padding: '14px 16px', marginBottom: 12, borderRadius: 10,
+    border: `1px solid ${COLORS.ink}`, background: COLORS.ink, color: COLORS.manila, fontSize: 16, fontWeight: 600,
+    textAlign: 'center', textDecoration: 'none', boxSizing: 'border-box', cursor: 'pointer' };
+  return (
+    <div style={{ padding: '72px 24px 24px', maxWidth: 420, margin: '0 auto' }}>
+      <div style={{ fontFamily: "'Archivo Condensed', sans-serif", fontWeight: 700, fontSize: 28, textTransform: 'uppercase', color: COLORS.ink }}>
+        Flipr<span style={{ color: COLORS.tagRed }}>.</span>
+      </div>
+      <p style={{ color: COLORS.graphite, fontSize: 16, margin: '12px 0 28px' }}>Sign in to turn photos into listings.</p>
+      {authError && <p style={{ color: COLORS.tagRed, fontSize: 14 }}>Sign-in did not finish. Please try again.</p>}
+      <a href={`${API_BASE}/auth/login?provider=Google`} style={button}>Continue with Google</a>
+      <a href={`${API_BASE}/auth/login`} style={{ ...button, background: 'transparent', color: COLORS.ink }}>Sign in with email</a>
+      <button onClick={() => setState('ready')} style={{ background: 'none', border: 'none', color: COLORS.graphite, fontSize: 13, textDecoration: 'underline', cursor: 'pointer', marginTop: 12 }}>
+        I have a demo invite code
+      </button>
+    </div>
+  );
+}
+
 function App() {
   const [screen, setScreen] = useState('home');
   const [selectedFiles, setSelectedFiles] = useState([]);
@@ -1334,7 +1378,7 @@ function App() {
 }
 
 const root = ReactDOM.createRoot(document.getElementById('root'));
-root.render(<App />);
+root.render(<SignInGate><App /></SignInGate>);
 </script>
 </body>
 </html>

@@ -233,6 +233,26 @@ Retry with the same `idempotency_key` returns the same response immediately (`ca
 
 ---
 
+## Sign-in (Cognito) setup
+
+People sign in to Flipr with email or Google through Amazon Cognito. The API is served from the
+same address as the page (`https://<site>/api/...`) so the sign-in cookie reaches it.
+
+1. **Google (optional).** In Google Cloud Console, create an OAuth client ("Web application").
+   After the first deploy, add the stack output `GoogleRedirectUri` as an authorized redirect URI.
+   Without a Google client, only email sign-in is offered.
+2. **First deploy.** Deploy as usual. `AppBaseUrl` can stay empty on this pass.
+3. **Second deploy.** Read the `DemoUrl` output and redeploy with
+   `--parameter-overrides AppBaseUrl=<DemoUrl> GoogleClientId=<id> GoogleClientSecret=<secret>`.
+   (The page address is only known after the first deploy, and Cognito needs it as the sign-in return address.)
+   Choose a unique `CognitoDomainPrefix`, which cannot contain "aws" or "cognito".
+4. Upload `index.html` and invalidate CloudFront as before.
+
+The demo invite code still works (small "I have a demo invite code" link on the sign-in page) and
+maps to a fixed demo user.
+
+---
+
 ## Teardown
 
 ```bash

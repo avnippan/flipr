@@ -17,23 +17,11 @@ from app.services.errors import (
     is_refusal_text,
 )
 from app.services.retry_utils import _is_transient_bedrock_error
-from app.services.vision import VISION_PROMPT
+from app.services.categories import infer_category
+from app.services.prompts import JSON_SCHEMA_HINT, VISION_PROMPT
 
 logger = structlog.get_logger(__name__)
 
-_JSON_SCHEMA_HINT = """
-Return ONLY a JSON object with exactly these fields (no markdown, no extra text):
-{
-  "brand": null or "string",
-  "item_type": "string (required, e.g. 'denim jacket', 'graphic tee')",
-  "color": null or "string",
-  "size": null or "string",
-  "condition": null or "poor" or "fair" or "good" or "excellent",
-  "material": null or "string",
-  "notable_details": ["list", "of", "strings"],
-  "search_query": "string (required, e.g. 'Levi's 501 jeans dark wash')"
-}
-"""
 
 _MIME_TO_FORMAT = {
     "image/jpeg": "jpeg",
@@ -146,7 +134,7 @@ class BedrockVisionService:
             If a size label is also visible in the image, prefer that over the measurements.
             """
 
-        prompt = VISION_PROMPT + measurement_context + _JSON_SCHEMA_HINT
+        prompt = VISION_PROMPT + measurement_context + JSON_SCHEMA_HINT
         image_format = _MIME_TO_FORMAT.get(mime_type, "jpeg")
 
         log = logger.bind(mime_type=mime_type)
@@ -169,6 +157,8 @@ class BedrockVisionService:
 
             clean_json = _strip_json_markdown(raw_text)
             result = ItemMetadata(**json.loads(clean_json))
+            if result.category == "other":
+                result.category = infer_category(result.item_type)
             
             log.info(
                 "bedrock_vision_complete",

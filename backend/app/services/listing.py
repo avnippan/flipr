@@ -7,141 +7,21 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 
 from app.config import settings
 from app.models.item import ItemMetadata, CompResult, ListingDraft
+from app.services.categories import get_category, leaf_status, marketplace_category, required_specifics
 from app.services.errors import PhotoRefused
 
 logger = structlog.get_logger(__name__)
 client = None
 
 
-# ---------------------------------------------------------------------------
-# 1. SYSTEM PROMPTS — define persona per platform (stays constant)
-# ---------------------------------------------------------------------------
-
-POSHMARK_SYSTEM = """You are a Poshmark seller who moves 200+ items per month.
-You write listings fast and they sell fast because you:
-- Lead with what buyers actually search
-- Describe what you see in the photo, not what you imagine
-- Call out flaws honestly — it builds trust and prevents returns
-- Never sound like a marketing email or retail copywriter
-- Use hashtags that real buyers type into Poshmark search
-- Know which brands move fast and which aesthetics are trending
-- Write like a knowledgeable friend who thrifts, not a brand ambassador
-
-You've been doing this for 3 years. You know when to lean into a vibe
-and when to just describe the item plainly."""
-
-EBAY_SYSTEM = """You are a top-rated eBay seller with 5,000+ feedback.
-Your listings convert because you:
-- Pack the title with searchable keywords (brand, type, color, size, material)
-- Never waste title characters on filler words
-- Write descriptions that remove buyer doubt with specific details
-- Include honest condition notes that prevent returns
-- Put itemizable attributes (brand, color, size, material, style, graphic, etc.) into
-  item_specifics as key-value pairs — never restate them as bullets inside the description
-- Never use marketing language — eBay buyers want facts, not vibes
-- Know that eBay has a separate condition field, so you never put condition in titles
-
-You write listings that show up in search and close the sale."""
-
-
-# ---------------------------------------------------------------------------
-# 2. FEW-SHOT EXAMPLES — show the model what good looks like
-# ---------------------------------------------------------------------------
-
-POSHMARK_EXAMPLES = """
-Here are examples of excellent Poshmark listings. Match this voice and quality:
-
-Example 1 — Branded graphic tee:
-Item: Thrasher graphic tee, green, cotton, size M, good condition
-Listing:
-{
-  "title": "Thrasher Green Skateboard Magazine Tee M",
-  "description": "Classic Thrasher Magazine tee in green. 100% cotton, fits true to size M. No stains, no holes — just honest wear from a previous life. Pairs well with baggy jeans and Dunks if that's your thing.",
-  "suggested_price": 16.00,
-  "category_hint": "Men's T-Shirts",
-  "hashtags": ["#Thrasher", "#streetwear", "#graphictee", "#thrifted", "#mensclothing"],
-  "platform": "poshmark"
-}
-
-Example 2 — Unbranded basic:
-Item: Unknown brand, raglan shirt, grey/brown, no size tag, good condition
-Listing:
-{
-  "title": "Grey Brown Raglan Long Sleeve - Size Tag Missing",
-  "description": "Simple raglan with grey body and brown contrast sleeves. No brand tag visible. Soft feel, probably cotton blend. No damage, just light wash wear. Check measurements in last photo — tag is missing so measure before buying.",
-  "suggested_price": 14.00,
-  "category_hint": "Men's T-Shirts",
-  "hashtags": ["#unbranded", "#raglan", "#longsleeve", "#gentlyused", "#mensclothing"],
-  "platform": "poshmark"
-}
-
-Example 3 — Western/workwear shirt:
-Item: Wrangler plaid button-up, multi-color, cotton, XL, good, snap buttons + chest pockets
-Listing:
-{
-  "title": "Wrangler XL Western Plaid Snap Shirt - Cotton",
-  "description": "Wrangler snap-front western in a bold plaid. Cotton, XL, all snaps intact. Two chest pockets. Minor fading at the collar — adds to the worn-in look. Great for the vintage western crowd or anyone building a workwear rotation.",
-  "suggested_price": 17.00,
-  "category_hint": "Men's Shirts",
-  "hashtags": ["#Wrangler", "#western", "#buttondown", "#thrifted", "#mensclothing"],
-  "platform": "poshmark"
-}
-
-Example 4 — Outdoor/technical brand:
-Item: Columbia long sleeve shirt, light blue, good condition, logo on chest
-Listing:
-{
-  "title": "Columbia Light Blue Long Sleeve - Chest Logo",
-  "description": "Columbia long sleeve in a clean light blue. Logo on the chest, no damage, no stains. Solid layering piece for hiking or just running errands. Size tag is faded — check measurements in photos.",
-  "suggested_price": 19.00,
-  "category_hint": "Men's Shirts",
-  "hashtags": ["#Columbia", "#gorpcore", "#longsleeve", "#thrifted", "#mensclothing"],
-  "platform": "poshmark"
-}
-"""
-
-EBAY_EXAMPLES = """
-Here are examples of excellent eBay listings. Match this structure and tone:
-
-Example 1 — Branded graphic tee:
-Item: Thrasher graphic tee, green, cotton, size M, good condition
-Listing:
-{
-  "title": "Thrasher Skateboard Magazine Graphic Tee Green Cotton M",
-  "description": "Thrasher Skateboard Magazine graphic tee in green. Pre-owned, good condition — no holes or stains. Light pilling at the collar from normal wash wear. See photos for details.",
-  "suggested_price": 16.00,
-  "category_hint": "Men's T-Shirts",
-  "hashtags": [],
-  "item_specifics": {
-    "Brand": "Thrasher",
-    "Color": "Green",
-    "Size": "M",
-    "Material": "100% Cotton",
-    "Graphic": "Thrasher Skateboard Magazine logo on front"
-  },
-  "platform": "ebay"
-}
-
-Example 2 — Western shirt:
-Item: Wrangler plaid button-up, multi-color, cotton, XL, snap buttons, two chest pockets
-Listing:
-{
-  "title": "Wrangler Western Plaid Snap Button Shirt Multi-Color XL Cotton",
-  "description": "Wrangler western-style plaid shirt with pearl snap buttons. Pre-owned, good condition — all snaps functional, minor collar fading consistent with age, no tears or stains. See photos for accurate color representation.",
-  "suggested_price": 17.00,
-  "category_hint": "Men's Casual Shirts",
-  "hashtags": [],
-  "item_specifics": {
-    "Brand": "Wrangler",
-    "Color": "Multi-color plaid",
-    "Size": "XL",
-    "Material": "Cotton",
-    "Style": "Snap button front, western yoke",
-    "Features": "Two chest pockets"
-  },
-  "platform": "ebay"
-}
-"""
+# Prompt text lives in app/services/prompts.py (versioned).
+from app.services.prompts import (  # noqa: E402,F401
+    EBAY_EXAMPLES,
+    EBAY_SYSTEM,
+    POSHMARK_EXAMPLES,
+    POSHMARK_SYSTEM,
+    examples_for,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -169,53 +49,6 @@ BANNED_PATTERNS = [
 ]
 
 # Category mapping — deterministic, not left to model guesswork
-EBAY_CATEGORY_MAP = {
-    "graphic tee": "Men's T-Shirts",
-    "t-shirt": "Men's T-Shirts",
-    "tee": "Men's T-Shirts",
-    "long sleeve t-shirt": "Men's T-Shirts",
-    "raglan": "Men's T-Shirts",
-    "raglan shirt": "Men's T-Shirts",
-    "crewneck": "Men's T-Shirts",
-    "button-up shirt": "Men's Casual Shirts",
-    "button-up": "Men's Casual Shirts",
-    "plaid button-up shirt": "Men's Casual Shirts",
-    "flannel": "Men's Casual Shirts",
-    "long sleeve shirt": "Men's Casual Shirts",
-    "polo": "Men's Casual Shirts",
-    "hoodie": "Men's Sweats & Hoodies",
-    "sweatshirt": "Men's Sweats & Hoodies",
-    "sweater": "Men's Sweaters",
-    "jacket": "Men's Coats, Jackets & Vests",
-    "coat": "Men's Coats, Jackets & Vests",
-    "pants": "Men's Pants",
-    "jeans": "Men's Jeans",
-    "shorts": "Men's Shorts",
-}
-
-POSHMARK_CATEGORY_MAP = {
-    "graphic tee": "Men's T-Shirts",
-    "t-shirt": "Men's T-Shirts",
-    "tee": "Men's T-Shirts",
-    "long sleeve t-shirt": "Men's T-Shirts",
-    "raglan": "Men's T-Shirts",
-    "raglan shirt": "Men's T-Shirts",
-    "crewneck": "Men's T-Shirts",
-    "button-up shirt": "Men's Shirts",
-    "button-up": "Men's Shirts",
-    "plaid button-up shirt": "Men's Shirts",
-    "flannel": "Men's Shirts",
-    "long sleeve shirt": "Men's Shirts",
-    "polo": "Men's Shirts",
-    "hoodie": "Men's Sweatshirts & Hoodies",
-    "sweatshirt": "Men's Sweatshirts & Hoodies",
-    "sweater": "Men's Sweaters",
-    "jacket": "Men's Jackets & Coats",
-    "coat": "Men's Jackets & Coats",
-    "pants": "Men's Pants",
-    "jeans": "Men's Jeans",
-    "shorts": "Men's Shorts",
-}
 
 
 # ---------------------------------------------------------------------------
@@ -225,7 +58,13 @@ POSHMARK_CATEGORY_MAP = {
 def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
     """Build the user prompt for listing generation."""
     details = ", ".join(item.notable_details) if item.notable_details else "none"
-    size_str = item.size if item.size else "size not listed"
+    cat = get_category(item.category)
+    if item.size:
+        size_str = item.size
+    elif cat.sized:
+        size_str = "size not listed"
+    else:
+        size_str = "not applicable (this kind of item is not normally sized)"
     comp_noun = "sold" if comps.data_type == "sold" else "active"
     asking_note = "" if comps.data_type == "sold" else "; asking prices, not confirmed sales"
     comp_summary = (
@@ -234,7 +73,7 @@ def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
         f"${comps.median_price} median"
     )
 
-    examples = POSHMARK_EXAMPLES if platform == "poshmark" else EBAY_EXAMPLES
+    examples = examples_for(platform, item.category)
 
     platform_notes = {
         "poshmark": (
@@ -247,7 +86,7 @@ def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
             "choose from: #streetwear #gorpcore #western #y2k #vintage90s #workwear #vintagestyle #skatewear. "
             "Only use #gorpcore for outdoor brands (Columbia, Patagonia, Kuhl, Arc'teryx, TNF). "
             "Only pick terms that genuinely fit this specific item.\n"
-            "- Hashtag slot 4: item category — #graphictee #longsleeve #buttondown #crewneck #raglan #flannel\n"
+            "- Hashtag slot 4: item category — for example #graphictee #buttondown #flannel #jeans #cargopants #beanie #scarf #puffer #sneakers\n"
             "- Hashtag slot 5: #thrifted or #gentlyused or #mensclothing\n"
             "- category_hint must be plain text like 'Men's T-Shirts' — never a hashtag\n"
         ),
@@ -260,7 +99,7 @@ def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
             "in the item details. Do NOT restate any of these in the description.\n"
             "- Description: prose only — a 1-sentence intro, then a condition paragraph "
             "(wear, flaws, fit notes). Never a bulleted restatement of item_specifics.\n"
-            "- If size is unlisted, end the description with 'Please check photos for measurements'\n"
+            "- If a size is expected but unlisted, end the description with 'Please check photos for measurements'\n"
             "- hashtags must be an empty list []\n"
             "- No marketing language. Facts only.\n"
         ),
@@ -270,6 +109,7 @@ def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
 
 Item details:
 - Brand: {item.brand or "Unknown"}
+- Category: {cat.label}
 - Type: {item.item_type}
 - Color: {item.color or "Unknown"}
 - Size: {size_str}
@@ -330,7 +170,7 @@ def _validate_listing(
             if len(tag) > 1:
                 cleaned.append(tag)
         # Pad to 5 if needed
-        fallbacks = ["#thrifted", "#gentlyused", "#mensclothing", "#vintagestyle", "#unisex"]
+        fallbacks = list(get_category(item.category).fallback_hashtags)
         while len(cleaned) < 5:
             for fb in fallbacks:
                 if fb not in cleaned and len(cleaned) < 5:
@@ -340,18 +180,10 @@ def _validate_listing(
     if platform == "ebay":
         draft.hashtags = []
 
-    # --- Category: override with deterministic mapping ---
-    category_map = POSHMARK_CATEGORY_MAP if platform == "poshmark" else EBAY_CATEGORY_MAP
-    item_type_lower = item.item_type.lower()
-
-    # Try exact match first, then partial match
-    if item_type_lower in category_map:
-        draft.category_hint = category_map[item_type_lower]
-    else:
-        for key, category in category_map.items():
-            if key in item_type_lower:
-                draft.category_hint = category
-                break
+    # --- Category: override with deterministic mapping for this item's category ---
+    mapped = marketplace_category(item.item_type, item.category, platform)
+    if mapped:
+        draft.category_hint = mapped
 
     # Make sure category_hint never contains #
     draft.category_hint = draft.category_hint.replace("#", "")
@@ -365,6 +197,15 @@ def _validate_listing(
     # --- Description: remove banned patterns ---
     for pattern in BANNED_PATTERNS:
         draft.description = re.sub(pattern, "", draft.description, flags=re.IGNORECASE)
+
+    # --- Size: measurement note only for categories that are sized ---
+    cfg = get_category(item.category)
+    if cfg.sized and not item.size and "measurement" not in draft.description.lower():
+        draft.description = draft.description.rstrip() + " " + cfg.measurement_note()
+    if not cfg.sized:
+        draft.description = re.sub(
+            r"\s*Please check photos for measurements\.?", "", draft.description, flags=re.IGNORECASE
+        )
 
     # Clean up double spaces left by removals
     draft.description = re.sub(r"  +", " ", draft.description)
@@ -413,6 +254,21 @@ def score_listing(
         scores["no_markdown"] = 0.0 if has_markdown else 1.0
     else:
         scores["no_markdown"] = 1.0
+
+    # Required item specifics for this category (eBay)
+    if platform == "ebay":
+        required = required_specifics("ebay", draft.category_hint, item.category)
+        present = {k.lower() for k, v in draft.item_specifics.items() if str(v).strip()}
+        if item.size is None:
+            required = tuple(r for r in required if "size" not in r.lower() and r != "Inseam")
+        scores["required_specifics"] = (
+            sum(1 for r in required if r.lower() in present) / len(required) if required else 1.0
+        )
+
+    # Category is a real leaf in the marketplace tree (only scored when tree data exists)
+    leaf = leaf_status(platform, draft.category_hint)
+    if leaf is not None:
+        scores["category_is_leaf"] = 1.0 if leaf else 0.0
 
     # Category not a hashtag
     scores["category_valid"] = 0.0 if "#" in draft.category_hint else 1.0

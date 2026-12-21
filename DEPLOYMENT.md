@@ -233,6 +233,44 @@ Retry with the same `idempotency_key` returns the same response immediately (`ca
 
 ---
 
+## Sign-in (Cognito) setup
+
+People sign in to Flipr with email or Google through Amazon Cognito. The API is served from the
+same address as the page (`https://<site>/api/...`) so the sign-in cookie reaches it.
+
+1. **Google (optional).** In Google Cloud Console, create an OAuth client ("Web application").
+   After the first deploy, add the stack output `GoogleRedirectUri` as an authorized redirect URI.
+   Without a Google client, only email sign-in is offered.
+2. **First deploy.** Deploy as usual. `AppBaseUrl` can stay empty on this pass.
+3. **Second deploy.** Read the `DemoUrl` output and redeploy with
+   `--parameter-overrides AppBaseUrl=<DemoUrl> GoogleClientId=<id> GoogleClientSecret=<secret>`.
+   (The page address is only known after the first deploy, and Cognito needs it as the sign-in return address.)
+   Choose a unique `CognitoDomainPrefix`, which cannot contain "aws" or "cognito".
+4. Upload `index.html` and invalidate CloudFront as before.
+
+The demo invite code still works (small "I have a demo invite code" link on the sign-in page) and
+maps to a fixed demo user.
+
+---
+
+## Connecting marketplaces (eBay)
+
+Each signed-in user connects their own eBay account; Flipr posts only through the account a user connects.
+The eBay routes stay off (404) until you turn them on.
+
+1. In the eBay developer portal, create a **Production** keyset and store its App ID and Cert ID in SSM as
+   `/flipr/ebay-app-id` and `/flipr/ebay-cert-id` (type `String`). Never put the Cert ID in the repo.
+2. Under "User Tokens", create a **RuName**. Set its "Auth accepted URL" to the stack output `EbayCallbackUrl`
+   (this needs `AppBaseUrl` set, see above).
+3. Redeploy with `--parameter-overrides EbayOAuthEnabled=true EbayRuName=<your RuName>`.
+4. eBay also requires a Marketplace Account Deletion notification endpoint (or an exemption) before a
+   production keyset works.
+
+Poshmark has no official listing API, so Flipr shows copy-ready fields instead of connecting an account.
+`GET /api/marketplaces` lists each marketplace and whether the signed-in user has connected it.
+
+---
+
 ## Teardown
 
 ```bash

@@ -72,7 +72,12 @@
 <script type="text/babel">
 const { useState, useEffect, useRef } = React;
 
-const API_BASE = "https://bvl98eh3bf.execute-api.us-east-1.amazonaws.com/dev";
+// Served over HTTPS (CloudFront), the API lives at the same address under /api, so the
+// sign-in cookie travels with every call. Anywhere else (plain-HTTP demo, local file) we
+// use the API Gateway address and the demo invite code.
+const COOKIE_MODE = location.protocol === 'https:';
+const API_BASE = COOKIE_MODE ? '/api' : "https://bvl98eh3bf.execute-api.us-east-1.amazonaws.com/dev";
+let cookieSignedIn = false; // set by SignInGate once /auth/me says we are signed in
 
 /* ─── Session token ───
    The invite code is typed once, sent once to POST /session, and never stored.
@@ -96,6 +101,7 @@ function setSessionToken(token, expiresInSeconds) {
 // Returns a valid token, asking for the invite code only if we have none. '' if cancelled.
 let sessionPromise = null;
 async function ensureSession() {
+  if (cookieSignedIn) return 'cookie'; // the browser sends the sign-in cookie by itself
   const existing = getSessionToken();
   if (existing) return existing;
   if (sessionPromise) return sessionPromise; // parallel jobs share one prompt
@@ -133,17 +139,29 @@ const COLORS = {
   graphite: '#8A8378',
 };
 
-/* ─── Scan history (localStorage, single-browser, no auth) ─── */
+/* ─── Scan history (localStorage, kept per signed-in user) ───
+   The key includes the user id, so one person's history is never shown to another person
+   (or to a signed-out visitor) using the same browser. Demo sessions use the user "default".
+   History from before this change (one shared key) is moved to the demo user only. */
+let currentUserId = 'default'; // set by SignInGate from /auth/me
+
+function historyKey() { return `flipr_history:${currentUserId}`; }
+
 function getJobHistory() {
-  const raw = localStorage.getItem('flipr_history');
-  if (raw === null) return [];
-  return JSON.parse(raw);
+  try {
+    const legacy = localStorage.getItem('flipr_history');
+    if (legacy !== null && currentUserId === 'default' && localStorage.getItem(historyKey()) === null) {
+      localStorage.setItem(historyKey(), legacy); // one-time move for the demo user
+    }
+    const raw = localStorage.getItem(historyKey());
+    return raw === null ? [] : JSON.parse(raw);
+  } catch (e) { return []; }
 }
 
 function saveJobToHistory(entry) {
   const history = getJobHistory();
   history.push(entry);
-  localStorage.setItem('flipr_history', JSON.stringify(history));
+  try { localStorage.setItem(historyKey(), JSON.stringify(history)); } catch (e) { /* storage full or unavailable */ }
 }
 
 function formatRelativeTime(timestamp) {
@@ -480,7 +498,9 @@ function ProcessingScreen({ files, onDone, onRetry }) {
       });
       if (createRes.status === 401) {
         setSessionToken(''); // expired or rejected: ask for the code again next time
-        throw new Error('Your session expired. Reload and enter the invite code again.');
+        throw new Error(cookieSignedIn
+          ? 'Your sign-in expired. Reload the page to sign in again.'
+          : 'Your session expired. Reload and enter the invite code again.');
       }
       if (!createRes.ok) throw new Error(await readApiError(createRes));
       const { job_id, upload_url, upload_fields } = await createRes.json();
@@ -495,7 +515,8 @@ function ProcessingScreen({ files, onDone, onRetry }) {
       while (!cancelled) {
         await new Promise(r => setTimeout(r, 2000));
         if (cancelled) return null;
-        const statusRes = await fetch(`${API_BASE}/jobs/${job_id}`);
+        const token = getSessionToken();
+        const statusRes = await fetch(`${API_BASE}/jobs/${job_id}`, token ? { headers: { 'Authorization': `Bearer ${token}` } } : undefined);
         if (!statusRes.ok) throw new Error(`jobs ${statusRes.status}`);
         const data = await statusRes.json();
         if (data.status === 'complete') return { job_id, ...data };
@@ -1289,6 +1310,100 @@ function HistoryScreen({ onSelect, onStartBatch, onBack }) {
 /* ══════════════════════════════════════════
    ROOT APP
 ══════════════════════════════════════════ */
+/* ─── Sign-in gate ───
+   Over HTTPS we ask the API who we are (GET /auth/me). Signed in: show the app.
+   Not signed in: show the sign-in screen, with the demo invite code as a small second way in. */
+function SignInGate({ children }) {
+  const [state, setState] = useState(COOKIE_MODE ? 'checking' : 'ready'); // 'checking' | 'out' | 'connect' | 'ready'
+  const [marketplaceList, setMarketplaceList] = useState([]); // everything GET /marketplaces returns
+  const [connectError, setConnectError] = useState('');
+
+  useEffect(() => {
+    if (!COOKIE_MODE) return;
+    (async () => {
+      try {
+        const me = await fetch(`${API_BASE}/auth/me`, { credentials: 'same-origin' });
+        cookieSignedIn = me.ok;
+        if (!me.ok) return setState('out');
+        currentUserId = (await me.json()).user_id || 'default';
+        // Signed in. If a marketplace can be connected and isn't, offer that once per browser session (skippable).
+        const list = await fetch(`${API_BASE}/marketplaces`, { credentials: 'same-origin' });
+        const all = list.ok ? (await list.json()).marketplaces : [];
+        const pending = all.filter(m => m.kind === 'oauth' && m.enabled && !m.connected);
+        let skipped = false;
+        try { skipped = sessionStorage.getItem('flipr_skip_connect') === '1'; } catch (e) { /* storage unavailable */ }
+        setMarketplaceList(all);
+        setState(pending.length && !skipped ? 'connect' : 'ready');
+      } catch (e) { setState('out'); }
+    })();
+  }, []);
+
+  async function connect(id) {
+    setConnectError('');
+    try {
+      const res = await fetch(`${API_BASE}/marketplaces/${id}/connect`, { method: 'POST', credentials: 'same-origin' });
+      if (!res.ok) throw new Error(await readApiError(res));
+      window.location.href = (await res.json()).url; // full-page redirect to the marketplace's own sign-in
+    } catch (e) { setConnectError(e.message); }
+  }
+
+  function skipConnect() {
+    try { sessionStorage.setItem('flipr_skip_connect', '1'); } catch (e) { /* ask again next visit */ }
+    setState('ready');
+  }
+
+  if (state === 'ready') return children;
+  if (state === 'checking') return <div style={{ padding: 40, textAlign: 'center', color: COLORS.graphite }}>Loading…</div>;
+
+  const params = new URLSearchParams(location.search);
+  const authError = params.get('auth') === 'error';
+  if (state === 'connect') {
+    const btn = { display: 'block', width: '100%', padding: '14px 16px', marginBottom: 12, borderRadius: 10,
+      border: `1px solid ${COLORS.ink}`, background: COLORS.ink, color: COLORS.manila, fontSize: 16, fontWeight: 600,
+      textAlign: 'center', boxSizing: 'border-box', cursor: 'pointer' };
+    return (
+      <div style={{ padding: '72px 24px 24px', maxWidth: 420, margin: '0 auto' }}>
+        <div style={{ fontFamily: "'Archivo Condensed', sans-serif", fontWeight: 700, fontSize: 28, textTransform: 'uppercase', color: COLORS.ink }}>
+          Flipr<span style={{ color: COLORS.tagRed }}>.</span>
+        </div>
+        <p style={{ color: COLORS.graphite, fontSize: 16, margin: '12px 0 8px' }}>Where do you sell?</p>
+        <p style={{ color: COLORS.graphite, fontSize: 14, margin: '0 0 24px' }}>
+          Connect your own account. Flipr only posts to accounts you connect, and you can use Flipr without connecting.
+        </p>
+        {params.get('ebay') === 'error' && <p style={{ color: COLORS.tagRed, fontSize: 14 }}>The connection did not finish. Please try again.</p>}
+        {connectError && <p style={{ color: COLORS.tagRed, fontSize: 14 }}>{connectError}</p>}
+        {marketplaceList.filter(m => m.enabled).map(m => (
+          m.kind === 'oauth' && !m.connected
+            ? <button key={m.id} onClick={() => connect(m.id)} style={btn}>Connect {m.name}</button>
+            : <div key={m.id} style={{ padding: '12px 4px', marginBottom: 8, fontSize: 15, color: COLORS.ink, borderBottom: `1px solid ${COLORS.ink}1a` }}>
+                {m.name}: {m.kind === 'oauth' ? 'Connected' : 'Ready (copy and paste)'}
+              </div>
+        ))}
+        <button onClick={skipConnect} style={{ background: 'none', border: 'none', color: COLORS.graphite, fontSize: 13, textDecoration: 'underline', cursor: 'pointer', marginTop: 12 }}>
+          Skip for now
+        </button>
+      </div>
+    );
+  }
+  const button = { display: 'block', width: '100%', padding: '14px 16px', marginBottom: 12, borderRadius: 10,
+    border: `1px solid ${COLORS.ink}`, background: COLORS.ink, color: COLORS.manila, fontSize: 16, fontWeight: 600,
+    textAlign: 'center', textDecoration: 'none', boxSizing: 'border-box', cursor: 'pointer' };
+  return (
+    <div style={{ padding: '72px 24px 24px', maxWidth: 420, margin: '0 auto' }}>
+      <div style={{ fontFamily: "'Archivo Condensed', sans-serif", fontWeight: 700, fontSize: 28, textTransform: 'uppercase', color: COLORS.ink }}>
+        Flipr<span style={{ color: COLORS.tagRed }}>.</span>
+      </div>
+      <p style={{ color: COLORS.graphite, fontSize: 16, margin: '12px 0 28px' }}>Sign in to turn photos into listings.</p>
+      {authError && <p style={{ color: COLORS.tagRed, fontSize: 14 }}>Sign-in did not finish. Please try again.</p>}
+      <a href={`${API_BASE}/auth/login?provider=Google`} style={button}>Continue with Google</a>
+      <a href={`${API_BASE}/auth/login`} style={{ ...button, background: 'transparent', color: COLORS.ink }}>Sign in with email</a>
+      <button onClick={() => setState('ready')} style={{ background: 'none', border: 'none', color: COLORS.graphite, fontSize: 13, textDecoration: 'underline', cursor: 'pointer', marginTop: 12 }}>
+        I have a demo invite code
+      </button>
+    </div>
+  );
+}
+
 function App() {
   const [screen, setScreen] = useState('home');
   const [selectedFiles, setSelectedFiles] = useState([]);
@@ -1345,7 +1460,7 @@ function App() {
 }
 
 const root = ReactDOM.createRoot(document.getElementById('root'));
-root.render(<App />);
+root.render(<SignInGate><App /></SignInGate>);
 </script>
 </body>
 </html>

@@ -13,135 +13,13 @@ logger = structlog.get_logger(__name__)
 client = None
 
 
-# ---------------------------------------------------------------------------
-# 1. SYSTEM PROMPTS — define persona per platform (stays constant)
-# ---------------------------------------------------------------------------
-
-POSHMARK_SYSTEM = """You are a Poshmark seller who moves 200+ items per month.
-You write listings fast and they sell fast because you:
-- Lead with what buyers actually search
-- Describe what you see in the photo, not what you imagine
-- Call out flaws honestly — it builds trust and prevents returns
-- Never sound like a marketing email or retail copywriter
-- Use hashtags that real buyers type into Poshmark search
-- Know which brands move fast and which aesthetics are trending
-- Write like a knowledgeable friend who thrifts, not a brand ambassador
-
-You've been doing this for 3 years. You know when to lean into a vibe
-and when to just describe the item plainly."""
-
-EBAY_SYSTEM = """You are a top-rated eBay seller with 5,000+ feedback.
-Your listings convert because you:
-- Pack the title with searchable keywords (brand, type, color, size, material)
-- Never waste title characters on filler words
-- Write descriptions that remove buyer doubt with specific details
-- Include honest condition notes that prevent returns
-- Put itemizable attributes (brand, color, size, material, style, graphic, etc.) into
-  item_specifics as key-value pairs — never restate them as bullets inside the description
-- Never use marketing language — eBay buyers want facts, not vibes
-- Know that eBay has a separate condition field, so you never put condition in titles
-
-You write listings that show up in search and close the sale."""
-
-
-# ---------------------------------------------------------------------------
-# 2. FEW-SHOT EXAMPLES — show the model what good looks like
-# ---------------------------------------------------------------------------
-
-POSHMARK_EXAMPLES = """
-Here are examples of excellent Poshmark listings. Match this voice and quality:
-
-Example 1 — Branded graphic tee:
-Item: Thrasher graphic tee, green, cotton, size M, good condition
-Listing:
-{
-  "title": "Thrasher Green Skateboard Magazine Tee M",
-  "description": "Classic Thrasher Magazine tee in green. 100% cotton, fits true to size M. No stains, no holes — just honest wear from a previous life. Pairs well with baggy jeans and Dunks if that's your thing.",
-  "suggested_price": 16.00,
-  "category_hint": "Men's T-Shirts",
-  "hashtags": ["#Thrasher", "#streetwear", "#graphictee", "#thrifted", "#mensclothing"],
-  "platform": "poshmark"
-}
-
-Example 2 — Unbranded basic:
-Item: Unknown brand, raglan shirt, grey/brown, no size tag, good condition
-Listing:
-{
-  "title": "Grey Brown Raglan Long Sleeve - Size Tag Missing",
-  "description": "Simple raglan with grey body and brown contrast sleeves. No brand tag visible. Soft feel, probably cotton blend. No damage, just light wash wear. Check measurements in last photo — tag is missing so measure before buying.",
-  "suggested_price": 14.00,
-  "category_hint": "Men's T-Shirts",
-  "hashtags": ["#unbranded", "#raglan", "#longsleeve", "#gentlyused", "#mensclothing"],
-  "platform": "poshmark"
-}
-
-Example 3 — Western/workwear shirt:
-Item: Wrangler plaid button-up, multi-color, cotton, XL, good, snap buttons + chest pockets
-Listing:
-{
-  "title": "Wrangler XL Western Plaid Snap Shirt - Cotton",
-  "description": "Wrangler snap-front western in a bold plaid. Cotton, XL, all snaps intact. Two chest pockets. Minor fading at the collar — adds to the worn-in look. Great for the vintage western crowd or anyone building a workwear rotation.",
-  "suggested_price": 17.00,
-  "category_hint": "Men's Shirts",
-  "hashtags": ["#Wrangler", "#western", "#buttondown", "#thrifted", "#mensclothing"],
-  "platform": "poshmark"
-}
-
-Example 4 — Outdoor/technical brand:
-Item: Columbia long sleeve shirt, light blue, good condition, logo on chest
-Listing:
-{
-  "title": "Columbia Light Blue Long Sleeve - Chest Logo",
-  "description": "Columbia long sleeve in a clean light blue. Logo on the chest, no damage, no stains. Solid layering piece for hiking or just running errands. Size tag is faded — check measurements in photos.",
-  "suggested_price": 19.00,
-  "category_hint": "Men's Shirts",
-  "hashtags": ["#Columbia", "#gorpcore", "#longsleeve", "#thrifted", "#mensclothing"],
-  "platform": "poshmark"
-}
-"""
-
-EBAY_EXAMPLES = """
-Here are examples of excellent eBay listings. Match this structure and tone:
-
-Example 1 — Branded graphic tee:
-Item: Thrasher graphic tee, green, cotton, size M, good condition
-Listing:
-{
-  "title": "Thrasher Skateboard Magazine Graphic Tee Green Cotton M",
-  "description": "Thrasher Skateboard Magazine graphic tee in green. Pre-owned, good condition — no holes or stains. Light pilling at the collar from normal wash wear. See photos for details.",
-  "suggested_price": 16.00,
-  "category_hint": "Men's T-Shirts",
-  "hashtags": [],
-  "item_specifics": {
-    "Brand": "Thrasher",
-    "Color": "Green",
-    "Size": "M",
-    "Material": "100% Cotton",
-    "Graphic": "Thrasher Skateboard Magazine logo on front"
-  },
-  "platform": "ebay"
-}
-
-Example 2 — Western shirt:
-Item: Wrangler plaid button-up, multi-color, cotton, XL, snap buttons, two chest pockets
-Listing:
-{
-  "title": "Wrangler Western Plaid Snap Button Shirt Multi-Color XL Cotton",
-  "description": "Wrangler western-style plaid shirt with pearl snap buttons. Pre-owned, good condition — all snaps functional, minor collar fading consistent with age, no tears or stains. See photos for accurate color representation.",
-  "suggested_price": 17.00,
-  "category_hint": "Men's Casual Shirts",
-  "hashtags": [],
-  "item_specifics": {
-    "Brand": "Wrangler",
-    "Color": "Multi-color plaid",
-    "Size": "XL",
-    "Material": "Cotton",
-    "Style": "Snap button front, western yoke",
-    "Features": "Two chest pockets"
-  },
-  "platform": "ebay"
-}
-"""
+# Prompt text lives in app/services/prompts.py (versioned).
+from app.services.prompts import (  # noqa: E402,F401
+    EBAY_EXAMPLES,
+    EBAY_SYSTEM,
+    POSHMARK_EXAMPLES,
+    POSHMARK_SYSTEM,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +125,7 @@ def _build_prompt(item: ItemMetadata, comps: CompResult, platform: str) -> str:
             "choose from: #streetwear #gorpcore #western #y2k #vintage90s #workwear #vintagestyle #skatewear. "
             "Only use #gorpcore for outdoor brands (Columbia, Patagonia, Kuhl, Arc'teryx, TNF). "
             "Only pick terms that genuinely fit this specific item.\n"
-            "- Hashtag slot 4: item category — #graphictee #longsleeve #buttondown #crewneck #raglan #flannel\n"
+            "- Hashtag slot 4: item category — for example #graphictee #buttondown #flannel #jeans #cargopants #beanie #scarf #puffer #sneakers\n"
             "- Hashtag slot 5: #thrifted or #gentlyused or #mensclothing\n"
             "- category_hint must be plain text like 'Men's T-Shirts' — never a hashtag\n"
         ),

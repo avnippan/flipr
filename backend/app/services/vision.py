@@ -13,24 +13,7 @@ logger = structlog.get_logger(__name__)
 
 client = None
 
-VISION_PROMPT = """
-You are an expert thrift reseller and brand authenticator with deep knowledge of secondhand market pricing.
-
-Analyze this image and extract structured item metadata for resale listing generation.
-
-Rules:
-- brand: Look carefully for logos, tags, stitching, hardware. Return null if not visible — do not guess.
-- item_type: Be specific. "denim jacket" not "jacket". "graphic tee" not "shirt".
-- condition: Assess based on visible wear, stains, fading, damage. Return null if condition isn't assessable.
-- search_query: This is the most important field. Produce a 3-7 word eBay search string that will match
-  listings of the same item. Include brand + item type + distinguishing features.
-  GOOD: "Levi's 501 jeans dark wash" / "Nike Air Max 90 white grey" / "Ralph Lauren polo shirt navy"
-  BAD: "vintage blue pants" / "nice sneakers" / "men's shirt" (too generic — comps will be worthless)
--- If a graphic appears to be from a known collab, IP, or artist (Disney, Marvel, Keith Haring, 
-  Studio Ghibli, etc.), name it specifically in notable_details and search_query.
-- notable_details: Be precise about placement. "chest pocket graphic" not "graphic front logo".
-  "embroidered patch pocket" not "logo". Specificity here directly improves comp accuracy.
-"""
+from app.services.prompts import VISION_PROMPT  # noqa: E402,F401
 
 
 def hash_image(image_bytes: bytes) -> str:

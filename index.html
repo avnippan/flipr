@@ -470,6 +470,7 @@ async function resizeToJpeg(file) {
 function ProcessingScreen({ files, onDone, onRetry }) {
   const [phase, setPhase] = useState('uploading'); // 'uploading' | 'analyzing'
   const [error, setError] = useState(null);
+  const [errorCode, setErrorCode] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -506,7 +507,12 @@ function ProcessingScreen({ files, onDone, onRetry }) {
         if (!statusRes.ok) throw new Error(`jobs ${statusRes.status}`);
         const data = await statusRes.json();
         if (data.status === 'complete') return { job_id, ...data };
-        if (data.status === 'failed') throw new Error(data.error || 'Job failed');
+        if (data.status === 'failed') {
+          const failure = new Error(data.error || 'Job failed');
+          // 'photo_refused' means retrying this same photo cannot work
+          failure.code = data.error_code || null;
+          throw failure;
+        }
       }
       return null;
     }
@@ -527,18 +533,23 @@ function ProcessingScreen({ files, onDone, onRetry }) {
         // matches. A failed photo becomes an error entry shown as its own card.
         const items = settled.map(s => {
           if (s.status === 'rejected') {
-            return { job_id: null, error: s.reason?.message || 'This photo failed.', result: null };
+            return { job_id: null, error: s.reason?.message || 'This photo failed.', error_code: s.reason?.code || null, result: null };
           }
           const r = s.value;
           if (!r) return null; // cancelled
           return { job_id: r.job_id, result: { metadata: r.metadata, comps: r.comps, listings: r.listings } };
         }).filter(Boolean);
         // If every photo failed there is nothing to show: use the retry screen.
-        if (items.length > 0 && items.every(i => i.error)) throw new Error(items[0].error);
+        if (items.length > 0 && items.every(i => i.error)) {
+          const failure = new Error(items[0].error);
+          // Only skip the retry when every photo was refused
+          failure.code = items.every(i => i.error_code === 'photo_refused') ? 'photo_refused' : null;
+          throw failure;
+        }
         const firstOk = items.find(i => !i.error);
         onDone(firstOk?.job_id || '', { status: 'completed', items });
       } catch (err) {
-        if (!cancelled) setError(err.message);
+        if (!cancelled) { setError(err.message); setErrorCode(err.code || null); }
       }
     }
 
@@ -551,7 +562,7 @@ function ProcessingScreen({ files, onDone, onRetry }) {
       <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
         <TopBar />
         <div style={{ padding: '12px 20px 20px' }}>
-          <div style={{ fontFamily: "'Archivo Condensed', sans-serif", fontWeight: 700, fontSize: 30, letterSpacing: '0.2px', color: COLORS.ink }}>Something went wrong</div>
+          <div style={{ fontFamily: "'Archivo Condensed', sans-serif", fontWeight: 700, fontSize: 30, letterSpacing: '0.2px', color: COLORS.ink }}>{errorCode === 'photo_refused' ? "This photo can't be listed" : 'Something went wrong'}</div>
           <div style={{ fontSize: 14, color: COLORS.tagRed, marginTop: 6, fontFamily: 'JetBrains Mono, monospace' }}>{error}</div>
         </div>
         <div style={{ padding: '0 20px' }}>
@@ -562,7 +573,7 @@ function ProcessingScreen({ files, onDone, onRetry }) {
               background: COLORS.ink, color: COLORS.manila,
               fontSize: 15, fontWeight: 600, cursor: 'pointer', fontFamily: 'Inter, sans-serif',
             }}
-          >Try again</button>
+          >{errorCode === 'photo_refused' ? 'Choose a different photo' : 'Try again'}</button>
         </div>
       </div>
     );
@@ -629,7 +640,7 @@ function ResultsScreen({ jobId, jobData, previewUrls, onNewBatch, onBackHome }) 
             )}
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 14, fontWeight: 600, color: COLORS.ink }}>Photo {index + 1} failed</div>
-              <div style={{ fontSize: 13, color: COLORS.graphite, marginTop: 2 }}>{item.error}. Start a new batch to try it again.</div>
+              <div style={{ fontSize: 13, color: COLORS.graphite, marginTop: 2 }}>{String(item.error).replace(/\.+$/, '')}.{item.error_code === 'photo_refused' ? '' : ' Start a new batch to try it again.'}</div>
             </div>
           </div>
         ))}

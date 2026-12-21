@@ -82,14 +82,27 @@ Parameters:
   BedrockModelId:
     Type: String
     Default: us.anthropic.claude-sonnet-4-6
+  EnableGuardrail:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: Create the Bedrock Guardrail below and attach it to every model call. Set "false" to switch it off.
   BedrockGuardrailId:
     Type: String
     Default: ""
+    Description: Optional. ID of a guardrail you manage yourself. When set, the stack does not create its own.
   BedrockGuardrailVersion:
     Type: String
     Default: DRAFT
+    Description: Version to use with BedrockGuardrailId. Ignored when the stack creates the guardrail.
 
 Conditions:
+  CreateGuardrail: !And
+    - !Equals [!Ref EnableGuardrail, "true"]
+    - !Equals [!Ref BedrockGuardrailId, ""]
+  UseGuardrail: !Or
+    - !Condition CreateGuardrail
+    - !Not [!Equals [!Ref BedrockGuardrailId, ""]]
   HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
   HasGoogle: !And
     - !Not [!Equals [!Ref GoogleClientId, ""]]
@@ -110,8 +123,15 @@ Globals:
         S3_BUCKET_NAME: !Ref ImagesBucket
         BEDROCK_MODEL_ID: !Ref BedrockModelId
         USE_BEDROCK: "true"
-        BEDROCK_GUARDRAIL_ID: !Ref BedrockGuardrailId
-        BEDROCK_GUARDRAIL_VERSION: !Ref BedrockGuardrailVersion
+        # Empty string = no guardrail (code skips guardrailConfig).
+        BEDROCK_GUARDRAIL_ID: !If
+          - CreateGuardrail
+          - !GetAtt PhotoGuardrail.GuardrailId
+          - !Ref BedrockGuardrailId
+        BEDROCK_GUARDRAIL_VERSION: !If
+          - CreateGuardrail
+          - !GetAtt PhotoGuardrailVersion.Version
+          - !Ref BedrockGuardrailVersion
         EBAY_APP_ID: !Ref EbayAppId
         EBAY_CERT_ID: !Ref EbayCertId
         EBAY_FULFILLMENT_POLICY_ID: !Ref EbayFulfillmentPolicyId
@@ -444,6 +464,49 @@ Resources:
               Resource:
                 - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-4-6
                 - arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-6
+        # Converse calls that carry a guardrailConfig also need ApplyGuardrail.
+        - !If
+          - UseGuardrail
+          - Statement:
+              - Effect: Allow
+                Action: bedrock:ApplyGuardrail
+                Resource: !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*
+          - !Ref AWS::NoValue
+
+  # Bedrock Guardrail: screens the seller's photo (and the model's reply) for
+  # hate and violence before the app uses it. A blocked call makes Converse
+  # return stopReason "guardrail_intervened", which process_job turns into a
+  # clear "photo can't be listed" message.
+  PhotoGuardrail:
+    Type: AWS::Bedrock::Guardrail
+    Condition: CreateGuardrail
+    Properties:
+      Name: !Sub flipr-photo-guardrail-${Environment}
+      Description: Blocks hateful and violent photos and text in the Flipr pipeline
+      BlockedInputMessaging: "This photo can't be listed because it appears to contain prohibited content."
+      BlockedOutputsMessaging: "This photo can't be listed because it appears to contain prohibited content."
+      ContentPolicyConfig:
+        FiltersConfig:
+          - Type: HATE
+            InputStrength: HIGH
+            OutputStrength: HIGH
+            InputModalities: [TEXT, IMAGE]
+            OutputModalities: [TEXT]
+          # MEDIUM, not HIGH: HIGH is more likely to block horror or band merch tees.
+          - Type: VIOLENCE
+            InputStrength: MEDIUM
+            OutputStrength: MEDIUM
+            InputModalities: [TEXT, IMAGE]
+            OutputModalities: [TEXT]
+
+  # A guardrail's DRAFT can change at any time; a numbered version cannot.
+  # The Lambdas use this version.
+  PhotoGuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Condition: CreateGuardrail
+    Properties:
+      GuardrailIdentifier: !GetAtt PhotoGuardrail.GuardrailId
+      Description: Hate and violence filters, text and image
 
   GetJobFunction:
     Type: AWS::Serverless::Function

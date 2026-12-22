@@ -11,6 +11,8 @@ from app.core.observability import emit_metric
 from app.models.item import ItemMetadata, CompResult, ListingDraft
 from app.services.errors import GUARDRAIL_OTHER, GuardrailBlocked, guardrail_category
 from app.services.retry_utils import _is_transient_bedrock_error
+from app.services import provenance
+from app.services.prompts import PROMPT_VERSIONS
 from app.services.listing import _build_prompt, _get_system_prompt, _validate_listing, score_listing
 
 logger = structlog.get_logger(__name__)
@@ -47,7 +49,7 @@ class BedrockListingService:
         stop=stop_after_attempt(3),
         reraise=True,
     )
-    def _call_converse(self, system_prompt: str, user_prompt: str) -> str:
+    def _call_converse(self, system_prompt: str, user_prompt: str, platform: str = "") -> str:
         """Call Bedrock Converse API with system and user prompts."""
         try:
             converse_kwargs = {
@@ -88,7 +90,12 @@ class BedrockListingService:
             logger.warning("bedrock_listing_guardrail_block", category=category)
             raise GuardrailBlocked(category)
 
-        return response["output"]["message"]["content"][0]["text"]
+        text = response["output"]["message"]["content"][0]["text"]
+        task = f"listing_{platform}"
+        provenance.record_call(
+            task, PROMPT_VERSIONS.get(task, "unversioned"), settings.bedrock_model_id, response, text, started
+        )
+        return text
 
     async def draft_for_platform(
         self, item: ItemMetadata, comps: CompResult, platform: str
@@ -102,6 +109,7 @@ class BedrockListingService:
                 self._call_converse,
                 _get_system_prompt(platform),
                 _build_prompt(item, comps, platform),
+                platform,
             )
             
             # Check for guardrail block message

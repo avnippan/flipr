@@ -9,6 +9,7 @@ from botocore.exceptions import ClientError
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception
 
 from app.core.observability import configure_logging, emit_metric, start_request
+from app.services import provenance
 from app.services.errors import (
     ERROR_CODE_PHOTO_REFUSED,
     GUARDRAIL_MODERATION,
@@ -28,6 +29,8 @@ logger = structlog.get_logger(__name__)
 # Write: PK=JOB#{job_id}  SK=META
 #        Status transitions: pending → processing → complete | failed
 #        Fields on complete: status, metadata (JSON), comps (JSON), listings (JSON), updated_at
+#        generation (JSON): per-call prompt version, model id, tokens, latency and raw model
+#        output. Internal only: get_job does not return it.
 #        Fields on failure:  status, error, updated_at
 
 dynamodb = boto3.resource("dynamodb")
@@ -117,6 +120,7 @@ def handler(event, context):
         log.info("process_job_start")
         emit_metric("JobsStarted", 1)
 
+        records = provenance.start()
         try:
             _update_job(table, job_id, {"status": "processing"})
 
@@ -140,6 +144,7 @@ def handler(event, context):
                 "metadata": json.dumps(item.model_dump()),
                 "comps": json.dumps(comps.model_dump()),
                 "listings": json.dumps([lst.model_dump() for lst in listings]),
+                "generation": json.dumps(records),
             })
 
             log.info("process_job_complete")
@@ -149,6 +154,8 @@ def handler(event, context):
             log.error("job_failed", error=str(e), error_type=type(e).__name__)
             emit_metric("JobsFailed", 1)
             updates = {"status": "failed", "error": _user_message(e)}
+            if records:
+                updates["generation"] = json.dumps(records)
             if isinstance(e, PhotoRefused):
                 # Tells the frontend not to offer a retry for this photo.
                 updates["error_code"] = ERROR_CODE_PHOTO_REFUSED

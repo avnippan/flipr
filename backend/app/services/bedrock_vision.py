@@ -18,7 +18,8 @@ from app.services.errors import (
 )
 from app.services.retry_utils import _is_transient_bedrock_error
 from app.services.categories import infer_category
-from app.services.prompts import JSON_SCHEMA_HINT, VISION_PROMPT
+from app.services import provenance
+from app.services.prompts import JSON_SCHEMA_HINT, PROMPT_VERSIONS, VISION_PROMPT
 
 logger = structlog.get_logger(__name__)
 
@@ -116,7 +117,11 @@ class BedrockVisionService:
             logger.warning("bedrock_vision_refused", stop_reason=response["stopReason"])
             raise PhotoRefused()
 
-        return response["output"]["message"]["content"][0]["text"]
+        text = response["output"]["message"]["content"][0]["text"]
+        provenance.record_call(
+            "vision", PROMPT_VERSIONS["vision"], settings.bedrock_model_id, response, text, started
+        )
+        return text
 
     async def analyze_image(
         self, image_bytes: bytes, mime_type: str, measurements: dict = None
